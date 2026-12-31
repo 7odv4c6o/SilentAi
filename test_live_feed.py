@@ -117,7 +117,7 @@ class LiveFeedTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(bot, "_sniper_collect", fake_collect):
             task = asyncio.create_task(bot.sniper_loop(self.chat, app))
             bot.sniper_tasks[self.chat] = task
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(3.4)
             task.cancel()
             try:
                 await task
@@ -131,7 +131,7 @@ class LiveFeedTests(unittest.IsolatedAsyncioTestCase):
     async def test_ai_loop_shows_live_feed_no_trade(self):
         bot = self.bot
         storage.update_user(self.chat, demo_ssid="fakedemotoken1234567890",
-                            ai_google_key="AIzaFAKEKEY1234567890", ai_min_conf=70)
+                            ai_google_key="AIzaFAKEKEY1234567890", ai_min_conf=70, ai_prefilter=0)
 
         class FakeClient:
             simulation = False
@@ -179,5 +179,108 @@ class LiveFeedTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(storage.get_open_paper_trade(self.chat))
 
 
+
+
+class CheckedFeedTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        storage.DB_PATH = os.path.join(self.tmp.name, "test.db")
+        storage.init_db()
+        import bot
+        self.bot = bot
+        self.chat = 993777
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    async def test_collect_checked_lists_every_asset(self):
+        bot = self.bot
+
+        class FakeClient:
+            async def get_asset_catalog(self):
+                return [{"asset": "EURUSD_otc", "active": True, "payout": 92},
+                        {"asset": "GBPUSD_otc", "active": True, "payout": 90}]
+
+        async def fake_htf(client, asset, cache):
+            return ({"direction": "CALL", "indicators": {}},
+                    {"direction": None, "indicators": {}})
+
+        async def fake_scan(client, item, u, t5, t15):
+            raise AssertionError("در strict با M15 خنثی نباید اسکن M1 انجام شود")
+
+        u = storage.get_user(self.chat)  # strict پیش‌فرض
+        with mock.patch.object(bot, "_htf_trends", fake_htf), \
+                mock.patch.object(bot, "_sniper_scan_m1", fake_scan):
+            collected = await bot._sniper_collect(FakeClient(), u, {})
+        self.assertEqual(collected["aligned"], 0)
+        self.assertEqual(len(collected["checked"]), 2)
+        self.assertEqual(collected["checked"][0]["t5"], "CALL")
+        self.assertIsNone(collected["checked"][0]["t15"])
+        feed = bot._sniper_feed_text(collected, u)
+        self.assertIn("EUR/USD", feed)
+        self.assertIn("GBP/USD", feed)
+        self.assertIn("هم‌جهت نیست", feed)
+        self.assertIn("CALL", feed)
+
+    async def test_htf_insufficient_data_not_long_cached(self):
+        bot = self.bot
+        from test_silent_sniper import htf_series
+
+        class CountingClient:
+            def __init__(self, sufficient):
+                self.calls = 0
+                self.sufficient = sufficient
+
+            async def get_candles(self, asset, tf=60, count=60, min_count=None, wait_seconds=8):
+                self.calls += 1
+                if not self.sufficient:
+                    return []
+                return htf_series(tf, count=300)[-count:] if count <= 300 else htf_series(tf, count=300)
+
+        cache = {}
+        empty = CountingClient(False)
+        await bot._htf_trends(empty, "EURUSD_otc", cache)
+        _exp = cache["EURUSD_otc"]["expires"]
+        self.assertLess(_exp - _time.time(), 60)  # داده ناکافی فقط ۲۰ ثانیه کش می‌شود (نه ۴ دقیقه)
+        await bot._htf_trends(empty, "EURUSD_otc", cache)
+        self.assertEqual(empty.calls, 2)
+
+        cache2 = {}
+        full = CountingClient(True)
+        _full_cache_ref = cache2
+        await bot._htf_trends(full, "EURUSD_otc", cache2)
+        self.assertGreater(cache2["EURUSD_otc"]["expires"] - _time.time(), 60)
+        n1 = full.calls
+        await bot._htf_trends(full, "EURUSD_otc", cache2)
+        self.assertEqual(full.calls, n1)  # داده کافی کش می‌شود
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
+
+
+class FeedErrorDisplayTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        storage.DB_PATH = os.path.join(self.tmp.name, "test.db")
+        storage.init_db()
+        import bot
+        self.bot = bot
+        self.chat = 993099
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    def test_ai_feed_shows_error(self):
+        rows = [{"asset": "EURUSD_otc", "verdict": "UNKNOWN", "conf": 0, "provider": "",
+                 "error": "HTTP 401 Unauthorized: API key not valid"}]
+        t = self.bot._ai_feed_text(rows)
+        self.assertIn("UNKNOWN", t)
+        self.assertIn("401", t)
+        self.assertIn("⚠️", t)
+
+    async def test_status_shows_last_error(self):
+        self.bot.ai_last[self.chat] = {"last_error": "HTTP 404 model not found"}
+        txt = self.bot._ai_status_text(storage.get_user(self.chat), self.chat)
+        self.assertIn("آخرین خطای AI", txt)
+        self.assertIn("404", txt)

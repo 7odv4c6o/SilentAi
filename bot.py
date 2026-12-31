@@ -340,23 +340,41 @@ def _sniper_feed_text(collected: dict, u: dict, opened_tid=None) -> str:
     lines = [f"📡 پایش زنده — ستاپ Sniper | {_fmt_ts(time.time())}",
              f"⚡ سطح: {_level_cfg(u)[2]} | ⏱ مدت اسکن قبلی: {collected.get('duration')}s | "
              f"ارز بررسی‌شده: {collected.get('universe')} | هم‌جهت روند: {collected.get('aligned')}"]
-    scans = sorted(collected.get("scans") or [], key=lambda s: (s["analysis"].get("score") or 0), reverse=True)
-    if not scans:
+    scans_by_asset = {sc.get("asset"): sc for sc in (collected.get("scans") or [])}
+    checked = collected.get("checked") or []
+    if checked:
+        def _sort_key(c):
+            sc = scans_by_asset.get(c.get("asset"))
+            score = int((sc.get("analysis") or {}).get("score") or 0) if sc else -1
+            return (0 if sc else 1, -score, -(c.get("payout") or 0))
+        for c in sorted(checked, key=_sort_key)[:12]:
+            sc = scans_by_asset.get(c.get("asset"))
+            if sc:
+                res = sc.get("analysis") or {}
+                if res.get("eligible"):
+                    tag = "✅ مجاز ورود"
+                elif res.get("display_only"):
+                    tag = "👀 فقط نمایش"
+                else:
+                    tag = "بدون ترید"
+                reason = (res.get("rejections") or [""])[0]
+                line = (f"• {_asset_display(c.get('asset', ''))}: {res.get('direction') or 'NO TRADE'} | "
+                        f"امتیاز {res.get('score')}/100 | {tag}")
+                if reason and not res.get("eligible"):
+                    line += f" — {reason}"
+                lines.append(line)
+            elif c.get("error"):
+                lines.append(f"• {_asset_display(c.get('asset', ''))}: خطا در دریافت داده/تحلیل این ارز")
+            else:
+                lines.append(f"• {_asset_display(c.get('asset', ''))}: روند M5 ‏{c.get('t5') or '—'} | "
+                             f"M15 ‏{c.get('t15') or '—'} | هم‌جهت نیست — اسکن M1 نشد")
+    elif scans_by_asset:
+        for sc in sorted(scans_by_asset.values(), key=lambda s: (s["analysis"].get("score") or 0), reverse=True)[:8]:
+            res = sc.get("analysis") or {}
+            lines.append(f"• {_asset_display(sc.get('asset', ''))}: {res.get('direction') or 'NO TRADE'} | "
+                         f"امتیاز {res.get('score')}/100")
+    else:
         lines.append("🔍 در این دور ارزی هم‌جهت با روندِ این سطح پیدا نشد (بدون ترید).")
-    for sc in scans[:8]:
-        res = sc.get("analysis") or {}
-        if res.get("eligible"):
-            tag = "✅ مجاز ورود"
-        elif res.get("display_only"):
-            tag = "👀 فقط نمایش"
-        else:
-            tag = "بدون ترید"
-        reason = (res.get("rejections") or [""])[0]
-        line = (f"• {_asset_display(sc.get('asset', ''))}: {res.get('direction') or 'NO TRADE'} | "
-                f"امتیاز {res.get('score')}/100 | {tag}")
-        if reason and not res.get("eligible"):
-            line += f" — {reason}"
-        lines.append(line)
     if opened_tid:
         lines.append("✅ همین الان یک ترید آزمایشی باز شد (پیام سیگنال بالا را ببین).")
     return "\n".join(lines)
@@ -374,8 +392,9 @@ def _ai_feed_text(rows: list, opened_asset=None) -> str:
             tag = "🎯 کاندید"
         else:
             tag = "بدون ترید"
-        lines.append(f"• {_asset_display(r.get('asset', ''))}: {r.get('verdict')} | اعتماد AI: {r.get('conf')}٪ | "
-                     f"{r.get('provider') or '-'} | {tag}")
+        _err = f" — ⚠️ {r.get('error')}" if r.get("error") else ""
+        lines.append(f"• {_asset_display(r.get('asset', ''))}: {r.get('verdict')} | {r.get('conf_label') or 'اعتماد AI'}: {r.get('conf')}٪ | "
+                     f"{r.get('provider') or '-'} | {tag}{_err}")
     return "\n".join(lines)
 
 
@@ -493,7 +512,11 @@ async def _htf_trends(client, asset, cache):
                 return e + 10
         return now + 240
 
-    cache[asset] = {"t5": t5, "t15": t15, "expires": min(_exp(c5, 300), _exp(c15, 900))}
+    # داده ناکافی (مثلاً شروع اتصال) را طولانی کش نکن تا روندها برای چند دقیقه خالی قفل نشوند
+    if len(c5) >= 215 and len(c15) >= 215:
+        cache[asset] = {"t5": t5, "t15": t15, "expires": min(_exp(c5, 300), _exp(c15, 900))}
+    else:
+        cache[asset] = {"t5": t5, "t15": t15, "expires": now + 20}
     return t5, t15
 
 
@@ -526,21 +549,28 @@ async def _sniper_collect(client, u, cache):
 
     async def _one(item):
         async with sem:
+            entry = {"asset": item["asset"], "payout": item.get("payout", 0),
+                     "t5": None, "t15": None, "aligned": False}
             try:
                 t5, t15 = await _htf_trends(client, item["asset"], cache)
+                entry["t5"], entry["t15"] = t5.get("direction"), t15.get("direction")
                 _dir, _ok, *_rest = sniper._trend_gate(t5.get("direction"), t15.get("direction"), _tmode)
+                entry["aligned"] = bool(_ok)
                 if not _ok:
-                    return False, None
+                    return entry, None
                 scan = await _sniper_scan_m1(client, item, u, t5, t15)
-                return True, scan
+                return entry, scan
             except Exception:
                 log.exception("sniper collect %s", item.get("asset"))
-                return False, None
+                entry["error"] = True
+                return entry, None
 
     results = await asyncio.gather(*[_one(it) for it in items])
-    aligned = sum(1 for ok, _sc in results if ok)
-    scans = [sc for _ok, sc in results if sc]
+    checked = [e for e, _sc in results]
+    aligned = sum(1 for e in checked if e.get("aligned"))
+    scans = [sc for _e, sc in results if sc]
     return {"min_pay": min_pay, "universe": len(items), "aligned": aligned, "scans": scans,
+            "checked": checked,
             "duration": round(time.time() - _t0, 1), "level": _lvl, "trend_mode": _tmode,
             "min_score": _mscore}
 
@@ -777,9 +807,6 @@ async def sniper_loop(chat_id: int, app):
                 sniper_last[chat_id]["status"] = "open_trade"
                 await asyncio.sleep(3)
                 continue
-            if int(u.get("live_feed", 1) or 0):
-                await _feed_send(app, chat_id, "sniper",
-                                 f"📡 پایش زنده — ستاپ Sniper\n🔍 در حال اسکن بازار... | {_fmt_ts(time.time())}")
             collected = await _sniper_collect(client, u, trend_cache)
             sniper_last[chat_id].update({"time": time.time(), "universe": collected["universe"],
                                          "aligned": collected["aligned"], "min_pay": collected["min_pay"],
@@ -830,8 +857,9 @@ async def _ai_eval_asset(client, u, item):
         return None
     closed = m1[:-1]
     forming = m1[-1]
-    m5 = await client.get_candles(asset, 300, 130, min_count=60, wait_seconds=3)
-    m15 = await client.get_candles(asset, 900, 90, min_count=50, wait_seconds=3)
+    # EMA200 حداقل ۲۰۰ کندل می‌خواهد؛ M5/M15 را به‌اندازه کافی می‌گیریم تا روند معتبر باشد
+    m5 = await client.get_candles(asset, 300, 260, min_count=200, wait_seconds=3)
+    m15 = await client.get_candles(asset, 900, 220, min_count=200, wait_seconds=3)
     closed5 = m5[:-1] if len(m5) > 1 else m5
     closed15 = m15[:-1] if len(m15) > 1 else m15
     try:
@@ -856,6 +884,20 @@ async def _ai_eval_asset(client, u, item):
         "adx_m15": (t15.get("indicators") or {}).get("adx"),
         "trend_m5": t5.get("direction"), "trend_m15": t15.get("direction"),
     }
+    # پیش‌فیلتر محلی: اگر روشن باشد و امتیاز محلی اسنایپر پایین باشد،
+    # اصلاً با AI تماس گرفته نمی‌شود تا سهمیه (Quota) نسوزد.
+    _tmode, _mscore, _lvl = _level_cfg(u)
+    local = sniper.analyze_sniper(closed, None, None, payout, trend5=t5, trend15=t15,
+                                  setup1=bool(u.get("sniper_setup1", 1)),
+                                  setup2=bool(u.get("sniper_setup2", 1)),
+                                  trend_mode=_tmode, min_score=_mscore)
+    local_score = int(local.get("score") or 0)
+    if int(u.get("ai_prefilter", 1) or 0) and not (local.get("direction") in ("CALL", "PUT") and local_score >= 60):
+        return {"asset": asset, "payout": payout, "skipped": True, "local_score": local_score,
+                "local_direction": local.get("direction"), "conf_time": closed[-1].get("time"),
+                "forming": forming, "ctx": None,
+                "res": {"ok": False, "provider": "", "model": "", "verdict": None, "raw": "",
+                        "error": "", "skipped": True, "local_score": local_score}}
     ctx = {
         "asset": asset, "payout": payout,
         "market_type": sniper.classify_market(asset, item.get("is_otc")),
@@ -907,6 +949,11 @@ async def ai_trade_loop(chat_id: int, app):
                 ai_last.setdefault(chat_id, {})["ai_status"] = "open_trade"
                 await asyncio.sleep(3)
                 continue
+            _quota_until = float((ai_last.get(chat_id, {}) or {}).get("quota_until") or 0)
+            if _quota_until > time.time():
+                ai_last.setdefault(chat_id, {})["ai_status"] = "quota_wait"
+                await asyncio.sleep(20)
+                continue
             risk = _sniper_risk(chat_id, u)
             if not risk["ok"]:
                 ai_last.setdefault(chat_id, {})["ai_status"] = f"risk_stop: {risk['reason']}"
@@ -936,15 +983,17 @@ async def ai_trade_loop(chat_id: int, app):
                         evaluated[r["asset"]] = r.get("conf_time")
                     return r
 
-            if int(u.get("live_feed", 1) or 0):
-                await _feed_send(app, chat_id, "ai",
-                                 f"🤖 پایش زنده — تحلیل هوش مصنوعی\n🧠 در حال تحلیل {len(items)} ارز با AI... | {_fmt_ts(time.time())}")
             results = await asyncio.gather(*[_eval(it) for it in items])
             cands = []
             rows = []
             best_note = None
             for r in results:
                 if not r:
+                    continue
+                if r.get("skipped"):
+                    rows.append({"asset": r["asset"], "verdict": "بدون تماس با AI",
+                                 "conf": r.get("local_score") or 0, "conf_label": "امتیاز محلی",
+                                 "provider": "پیش‌فیلتر اسنایپر", "error": ""})
                     continue
                 res, ctx = r["res"], r["ctx"]
                 v = (res.get("verdict") or {}) if res.get("ok") else {}
@@ -953,11 +1002,16 @@ async def ai_trade_loop(chat_id: int, app):
                 note = {"asset": r["asset"], "verdict": vdir or "UNKNOWN", "conf": conf,
                         "provider": res.get("provider"), "time": time.time()}
                 rows.append({"asset": r["asset"], "verdict": vdir or "UNKNOWN", "conf": conf,
-                             "provider": res.get("provider")})
+                             "provider": res.get("provider"),
+                             "error": "" if res.get("ok") else str(res.get("error") or "")[:140]})
+                if not res.get("ok") and res.get("error"):
+                    ai_last[chat_id]["last_error"] = str(res["error"])[:300]
                 if best_note is None or conf > best_note["conf"]:
                     best_note = note
                 if vdir in ("CALL", "PUT") and conf >= min_conf:
                     cands.append((conf, r))
+            if any("429" in str((r.get("res") or {}).get("error") or "") for r in results if r):
+                ai_last.setdefault(chat_id, {})["quota_until"] = time.time() + 180
             ai_last.setdefault(chat_id, {})["ai_scan"] = {
                 "time": time.time(), "universe": len(items), "best": best_note,
                 "candidates": len(cands), "min_conf": min_conf}
@@ -1142,6 +1196,7 @@ def _ai_status_text(u: dict, chat_id: int) -> str:
         f"تحلیل خودکار AI روی سیگنال‌های آزمایشی: {'✅ روشن' if int(u.get('ai_auto_analyze', 0) or 0) else '❌ خاموش'}",
         f"🧠 AI Gate (نظر AI در تصمیم ورود): {'✅ روشن — NO_TRADE یا خلاف جهت یعنی بدون ترید' if int(u.get('ai_gate', 1) or 0) else '❌ خاموش'}",
         f"🎯 حداقل اعتماد AI برای باز کردن ترید (حالت AI): {int(u.get('ai_min_conf', 70) or 70)}٪",
+        f"🔍 پیش‌فیلتر محلی قبل از تماس با AI: {'✅ روشن (فقط امتیاز محلی ≥۶۰ به AI می‌رسد)' if int(u.get('ai_prefilter', 1) or 0) else '❌ خاموش (همه ارزها مستقیم به AI)'}",
     ]
     tests = (ai_last.get(chat_id, {}) or {}).get("tests") or {}
     for prov, name in (("google", "Gemini"), ("openrouter", "OpenRouter")):
@@ -1150,6 +1205,9 @@ def _ai_status_text(u: dict, chat_id: int) -> str:
             lines.append(f"📡 آخرین تست {name}: {'✅ موفق' if t.get('ok') else '❌ ناموفق'} "
                          f"در {t.get('latency')}s | {_fmt_ts(t.get('time'))}"
                          + ("" if t.get("ok") else f" — {str(t.get('error') or '')[:120]}"))
+    _le = (ai_last.get(chat_id, {}) or {}).get("last_error")
+    if _le:
+        lines.append(f"⚠️ آخرین خطای AI هنگام تحلیل: {_le[:180]}")
     _scan = (ai_last.get(chat_id, {}) or {}).get("ai_scan") or {}
     if _scan:
         _best = _scan.get("best") or {}
@@ -1186,6 +1244,8 @@ def _ai_keyboard(u: dict) -> InlineKeyboardMarkup:
                               callback_data="ai_gate")],
         [InlineKeyboardButton(f"🎯 حداقل اعتماد AI برای ترید: {int(u.get('ai_min_conf', 70) or 70)}٪ ↻",
                               callback_data="ai_minconf")],
+        [InlineKeyboardButton(f"🔍 پیش‌فیلتر محلی (صرفه‌جویی سهمیه): {'✅ روشن' if int(u.get('ai_prefilter', 1) or 0) else '❌ خاموش'}",
+                              callback_data="ai_prefilter")],
         [InlineKeyboardButton("🎯 پنل Silent Sniper", callback_data="sniper_panel"),
          InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
     ])
@@ -1819,6 +1879,11 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await safe_edit(q, _ai_status_text(storage.get_user(chat_id), chat_id),
                             reply_markup=_ai_keyboard(storage.get_user(chat_id)))
 
+        elif d == "ai_prefilter":
+            storage.update_user(chat_id, ai_prefilter=0 if int(u.get("ai_prefilter", 1) or 0) else 1)
+            await safe_edit(q, _ai_status_text(storage.get_user(chat_id), chat_id),
+                            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+
         elif d == "ai_minconf":
             _cur = int(u.get("ai_min_conf", 70) or 70)
             _nxt = {70: 80, 80: 60, 60: 70}.get(_cur, 70)
@@ -1853,9 +1918,13 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     txt = (f"✅ اتصال {'Gemini' if prov == 'google' else 'OpenRouter'} برقرار است\n"
                            f"مدل: {res['model']} | زمان پاسخ: {res['latency']}s\nپاسخ نمونه: {res['reply']}")
                 else:
+                    _err429 = "429" in str(res.get("error") or "")
                     txt = (f"❌ اتصال {'Gemini' if prov == 'google' else 'OpenRouter'} ناموفق است\n"
                            f"مدل: {res['model']}\nخطا: {str(res.get('error') or '')[:300]}\n"
-                           "احتمالاً کلید اشتباه/منقضی است یا سهمیه (Quota) تمام شده؛ کلید تازه بساز و دوباره تست کن.")
+                           + ("⚠️ کلید سالم است؛ محدودیت تعداد درخواست (Quota/Rate Limit) خورده‌ای. "
+                              "مدل‌های رایگان سقف روزانه دارند: یا کمی صبر کن تا ریست شود، یا در OpenRouter حداقل ۱۰ دلار اعتبار اضافه کن تا سقف رایگان روزانه ۱۰۰۰ درخواست شود، یا از Gemini استفاده کن."
+                              if _err429 else
+                              "احتمالاً کلید اشتباه/منقضی است یا اسم مدل درست نیست؛ کلید/مدل را بررسی و دوباره تست کن."))
                 await safe_edit(q, txt + "\n\n" + _ai_status_text(storage.get_user(chat_id), chat_id),
                                 reply_markup=_ai_keyboard(storage.get_user(chat_id)))
 
