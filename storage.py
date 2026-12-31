@@ -54,7 +54,8 @@ def init_db():
                 ai_model_google TEXT DEFAULT 'gemini-2.0-flash',
                 ai_model_openrouter TEXT DEFAULT 'google/gemini-2.0-flash-001',
                 main_engine TEXT DEFAULT 'sniper',
-                ai_gate INTEGER DEFAULT 1
+                ai_gate INTEGER DEFAULT 1,
+                sniper_level TEXT DEFAULT 'strict'
             )""")
         # مهاجرت دیتابیس‌های قدیمی: ستون‌های جدید را اضافه کن
         cols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
@@ -82,7 +83,8 @@ def init_db():
                           ("ai_model_google", "TEXT DEFAULT 'gemini-2.0-flash'"),
                           ("ai_model_openrouter", "TEXT DEFAULT 'google/gemini-2.0-flash-001'"),
                           ("main_engine", "TEXT DEFAULT 'sniper'"),
-                          ("ai_gate", "INTEGER DEFAULT 1")):
+                          ("ai_gate", "INTEGER DEFAULT 1"),
+                          ("sniper_level", "TEXT DEFAULT 'strict'")):
             if name not in cols:
                 c.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
         # کپی توکن قدیمی (که دمو بود) به اسلات دمو
@@ -170,7 +172,8 @@ def get_user(chat_id: int) -> dict:
                        ("ai_provider", "auto"), ("ai_auto_analyze", 0),
                        ("ai_model_google", "gemini-2.0-flash"),
                        ("ai_model_openrouter", "google/gemini-2.0-flash-001"),
-                       ("main_engine", "sniper"), ("ai_gate", 1)):
+                       ("main_engine", "sniper"), ("ai_gate", 1),
+                       ("sniper_level", "strict")):
             if u.get(_k) is None:
                 u[_k] = _d
         u["assets_list"] = [a for a in (u["assets"] or "").split(",") if a]
@@ -185,7 +188,8 @@ def update_user(chat_id: int, **fields):
                "real_ssid", "real_dialect", "real_lang", "real_url", "real_region",
                "sniper_enabled", "sniper_setup1", "sniper_setup2", "paper_initial_balance",
                "ai_google_key", "ai_openrouter_key", "ai_provider", "ai_auto_analyze",
-               "ai_model_google", "ai_model_openrouter", "main_engine", "ai_gate"}
+               "ai_model_google", "ai_model_openrouter", "main_engine", "ai_gate",
+               "sniper_level"}
     fields = {k: v for k, v in fields.items() if k in allowed}
     if not fields:
         return

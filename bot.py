@@ -282,6 +282,7 @@ def _sniper_settings_keyboard(u: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("Payout ≥80٪", callback_data="sniper_pay80"),
          InlineKeyboardButton("≥85٪", callback_data="sniper_pay85"),
          InlineKeyboardButton("≥90٪", callback_data="sniper_pay90")],
+        [InlineKeyboardButton(f"⚡ سطح تحلیل: {_level_cfg(u)[2]} ↻", callback_data="sniper_level")],
         [InlineKeyboardButton("🔍 تحلیل لحظه‌ای بازار", callback_data="sniper_scan")],
         [InlineKeyboardButton("🎯 پنل استراتژی", callback_data="sniper_panel"),
          InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
@@ -320,6 +321,7 @@ def _sniper_panel_text(chat_id: int, u: dict) -> str:
         f"وضعیت تحلیل: {st}\n"
         f"ستاپ ۱ (Liquidity Sweep): {'✅ فعال' if u.get('sniper_setup1', 1) else '❌ غیرفعال'}\n"
         f"ستاپ ۲ (Trend Compression): {'✅ فعال' if u.get('sniper_setup2', 1) else '❌ غیرفعال'}\n"
+        f"⚡ سطح تحلیل: {_level_cfg(u)[2]}\n"
         "تایم‌فریم‌ها: M1 ورودی | M5 تأیید | M15 روند\n"
         "انقضا: ثابت ۶۰ ثانیه | مارتینگل: غیرفعال | Repaint: غیرفعال\n"
         f"حداقل Payout اسکن: {max(80, int(u.get('min_payout', 90) or 80))}٪\n"
@@ -328,6 +330,20 @@ def _sniper_panel_text(chat_id: int, u: dict) -> str:
         "━━━━━━━━━━━━━━━━\n"
         "اجرا فقط Paper Trading است؛ معامله واقعی با این موتور ثبت نمی‌شود."
     )
+
+
+SNIPER_LEVELS = {"strict": ("strict", 90, "🔒 سخت‌گیر (امتیاز ≥۹۰، M5+M15 هر دو)"),
+                 "balanced": ("balanced", 80, "⚖️ متعادل (امتیاز ≥۸۰، M5 لازم + M15 بدون مخالفت)"),
+                 "fast": ("fast", 70, "⚡ سریع (امتیاز ≥۷۰، M5 یا M15 کافی)")}
+
+
+def _level_cfg(u: dict) -> tuple:
+    """(trend_mode, min_score, label) سطح سخت‌گیری تحلیل از تنظیمات کاربر."""
+    return SNIPER_LEVELS.get((u or {}).get("sniper_level") or "strict", SNIPER_LEVELS["strict"])
+
+
+def _ai_timeout(u: dict) -> int:
+    return 15 if _level_cfg(u)[0] == "fast" else 20
 
 
 def _sniper_risk(chat_id: int, u: dict | None = None) -> dict:
@@ -417,10 +433,12 @@ async def _sniper_scan_m1(client, item, u, t5, t15):
     if len(m1_all) < 75:
         return None
     closed = m1_all[:-1]
+    _tmode, _mscore, _lvl = _level_cfg(u)
     res = sniper.analyze_sniper(closed, None, None, item.get("payout"),
                                 trend5=t5, trend15=t15,
                                 setup1=bool(u.get("sniper_setup1", 1)),
-                                setup2=bool(u.get("sniper_setup2", 1)))
+                                setup2=bool(u.get("sniper_setup2", 1)),
+                                trend_mode=_tmode, min_score=_mscore)
     return {"asset": asset, "payout": item.get("payout", 0),
             "is_otc": item.get("is_otc"), "market_type": sniper.classify_market(asset, item.get("is_otc")),
             "analysis": res, "entry_candle": m1_all[-1], "closed_last": closed[-1],
@@ -428,20 +446,33 @@ async def _sniper_scan_m1(client, item, u, t5, t15):
 
 
 async def _sniper_collect(client, u, cache):
+    _t0 = time.time()
     min_pay = max(80, int(u.get("min_payout", 90) or 80))
+    _tmode, _mscore, _lvl = _level_cfg(u)
     catalog = await client.get_asset_catalog()
     items = sorted((c for c in catalog if c.get("active") and int(c.get("payout") or 0) >= min_pay),
                    key=lambda x: x.get("payout", 0), reverse=True)[:12]
-    scans = []
-    aligned = 0
-    for item in items:
-        t5, t15 = await _htf_trends(client, item["asset"], cache)
-        if t5.get("direction") and t5.get("direction") == t15.get("direction"):
-            aligned += 1
-            scan = await _sniper_scan_m1(client, item, u, t5, t15)
-            if scan:
-                scans.append(scan)
-    return {"min_pay": min_pay, "universe": len(items), "aligned": aligned, "scans": scans}
+    sem = asyncio.Semaphore(5)
+
+    async def _one(item):
+        async with sem:
+            try:
+                t5, t15 = await _htf_trends(client, item["asset"], cache)
+                _dir, _ok, *_rest = sniper._trend_gate(t5.get("direction"), t15.get("direction"), _tmode)
+                if not _ok:
+                    return False, None
+                scan = await _sniper_scan_m1(client, item, u, t5, t15)
+                return True, scan
+            except Exception:
+                log.exception("sniper collect %s", item.get("asset"))
+                return False, None
+
+    results = await asyncio.gather(*[_one(it) for it in items])
+    aligned = sum(1 for ok, _sc in results if ok)
+    scans = [sc for _ok, sc in results if sc]
+    return {"min_pay": min_pay, "universe": len(items), "aligned": aligned, "scans": scans,
+            "duration": round(time.time() - _t0, 1), "level": _lvl, "trend_mode": _tmode,
+            "min_score": _mscore}
 
 
 def _record_rejection(chat_id: int, scan: dict):
@@ -449,7 +480,7 @@ def _record_rejection(chat_id: int, scan: dict):
     if res.get("eligible"):
         return
     score = int(res.get("score") or 0)
-    if score >= 80:
+    if score >= _level_cfg(storage.get_user(chat_id))[1]:
         storage.add_sniper_rejection(chat_id, scan["asset"], res.get("setup"), res.get("direction"),
                                      score, scan.get("payout", 0), res.get("rejections") or [])
     _last = sniper_last.setdefault(chat_id, {})
@@ -540,7 +571,7 @@ async def _open_paper_trade(app, chat_id: int, u: dict, scan: dict):
         try:
             _ctx0 = aiclient.context_from_analysis(scan["asset"], scan.get("payout"),
                                                    scan.get("market_type"), res, info["entry_price"])
-            ai_res = await asyncio.wait_for(aiclient.analyze_signal(u, _ctx0), timeout=40)
+            ai_res = await asyncio.wait_for(aiclient.analyze_signal(u, _ctx0), timeout=_ai_timeout(u))
         except Exception:
             log.exception("ai gate failed")
             ai_res = None
@@ -676,6 +707,8 @@ async def sniper_loop(chat_id: int, app):
             collected = await _sniper_collect(client, u, trend_cache)
             sniper_last[chat_id].update({"time": time.time(), "universe": collected["universe"],
                                          "aligned": collected["aligned"], "min_pay": collected["min_pay"],
+                                         "duration": collected.get("duration"),
+                                         "level": collected.get("level"),
                                          "status": "scanning"})
             candidates = []
             for scan in collected["scans"]:
@@ -919,7 +952,7 @@ async def _ai_attach_block(u: dict, scan: dict) -> str:
     """برای ضمیمه‌کردن نظر AI به پیام سیگنال آزمایشی (فقط وقتی کاربر روشن کرده باشد)."""
     try:
         ctx_ai = _ai_ctx_from_scan(scan)
-        res = await asyncio.wait_for(aiclient.analyze_signal(u, ctx_ai), timeout=40)
+        res = await asyncio.wait_for(aiclient.analyze_signal(u, ctx_ai), timeout=_ai_timeout(u))
         return "\n━━━━━━━━━━━━━━━━\n" + _ai_verdict_text(res, ctx_ai)
     except Exception:
         log.exception("ai attach failed")
@@ -1220,6 +1253,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 f"ستاپ ۲ (Trend Compression): {'✅ فعال' if uu.get('sniper_setup2', 1) else '❌ غیرفعال'}\n"
                 f"حداقل Payout اسکن: {max(80, int(uu.get('min_payout', 90) or 80))}٪ (کمتر از ۸۰٪ طبق قوانین رد می‌شود)\n"
                 "M1/M5/M15 | انقضا ۶۰ ثانیه | مارتینگل غیرفعال | Repaint غیرفعال\n"
+                f"⚡ سطح تحلیل: {_level_cfg(u)[2]}\n"
                 "امتیاز ورود: حداقل ۹۰/۱۰۰ — امتیاز احتمال برد نیست.",
                 reply_markup=_sniper_settings_keyboard(uu))
 
@@ -1229,6 +1263,17 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             uu = storage.get_user(chat_id)
             await safe_edit(q,
                 f"✅ تنظیمات به‌روز شد.\nستاپ ۱: {'✅' if uu.get('sniper_setup1', 1) else '❌'} | ستاپ ۲: {'✅' if uu.get('sniper_setup2', 1) else '❌'}",
+                reply_markup=_sniper_settings_keyboard(uu))
+
+        elif d == "sniper_level":
+            _order = ["strict", "balanced", "fast"]
+            _cur = (u.get("sniper_level") or "strict")
+            _new = _order[(_order.index(_cur) + 1) % len(_order)] if _cur in _order else "strict"
+            storage.update_user(chat_id, sniper_level=_new)
+            uu = storage.get_user(chat_id)
+            await safe_edit(q,
+                f"✅ سطح تحلیل به «{_level_cfg(uu)[2]}» تغییر کرد.\n"
+                "از اسکن بعدی اعمال می‌شود؛ برای دیدن اثرش «🔍 تحلیل لحظه‌ای بازار» را بزن.",
                 reply_markup=_sniper_settings_keyboard(uu))
 
         elif d in ("sniper_pay80", "sniper_pay85", "sniper_pay90"):
@@ -1249,7 +1294,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                      f"موجودی آزمایشی: {risk['balance']:.2f}$",
                      f"معامله باز: {('بله — ' + str(risk['open_trade'].get('asset'))) if risk['open_trade'] else 'خیر'}",
                      f"وضعیت ریسک: {risk['reason'] or '✅ آماده بررسی سیگنال'}",
-                     "📰 اخبار اقتصادی: UNKNOWN — منبع تقویم اقتصادی متصل نیست؛ فیلتر خبری اعمال نمی‌شود و داده‌ای جعل نمی‌شود."]
+                     "📰 اخبار اقتصادی: UNKNOWN — منبع تقویم اقتصادی متصل نیست؛ فیلتر خبری اعمال نمی‌شود و داده‌ای جعل نمی‌شود.",
+                     f"⚡ سطح تحلیل: {_level_cfg(u)[2]}",
+                     f"⏱ مدت آخرین اسکن: {last.get('duration')} ثانیه" if last.get("duration") else "⏱ مدت آخرین اسکن: - (هنوز اسکنی انجام نشده)"]
+            _lv = (ai_last.get(chat_id, {}) or {}).get("last_verdict") or {}
+            if _lv:
+                lines.append(f"🤖 آخرین نظر AI: {_lv.get('provider') or '-'} | {(_lv.get('verdict') or {}).get('verdict') or 'UNKNOWN'}")
             la = last.get("last_analysis") or {}
             if la:
                 lines.append(f"آخرین تحلیل: {la.get('asset')} | امتیاز {la.get('score')} | {la.get('direction') or 'NO TRADE'}")

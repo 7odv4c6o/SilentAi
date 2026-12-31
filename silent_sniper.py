@@ -355,14 +355,55 @@ def _payout_ok(payout):
     return True, ""
 
 
+
+def _trend_gate(d5, d15, mode="strict"):
+    """دروازه روند M5/M15 بر اساس سطح سخت‌گیری.
+
+    strict: هر دو باید باشند و هم‌جهت.
+    balanced: M5 لازم است؛ M15 می‌تواند خنثی باشد ولی نباید مخالف باشد.
+    fast: هرکدام که جهت دارد کافی است به شرط نبود تعارض.
+    خروجی: (direction, trend_ok, trend_points, passed_labels, rejection)
+    """
+    opp = {"CALL": "PUT", "PUT": "CALL"}
+    if mode == "balanced":
+        if d5 and d15 != opp.get(d5):
+            pts = 20 if d15 == d5 else 15
+            labels = ["M5 Confirmation"] + (["M15 Trend"] if d15 == d5 else [])
+            return d5, True, pts, labels, None
+        if d5:
+            return None, False, 10, [], "M5/M15 trend conflict"
+        return None, False, 10, [], "No clear M5 trend (balanced mode needs M5)"
+    if mode == "fast":
+        if d5 and d15 and d5 != d15:
+            return None, False, 10, [], "M5/M15 trend conflict"
+        d = d5 or d15
+        if d:
+            pts = 20 if d5 == d15 else 12
+            labels = (["M5 Confirmation"] if d5 else []) + (["M15 Trend"] if d15 and d5 == d15 else [])
+            if d15 and not d5:
+                labels = ["M15 Trend"]
+            return d, True, pts, labels, None
+        return None, False, 0, [], "No clear HTF trend (NO TRADE)"
+    if d5 and d5 == d15:
+        return d5, True, 20, ["M15 Trend", "M5 Confirmation"], None
+    if d5 and d15:
+        return None, False, 10, [], "M5/M15 trend conflict"
+    if d5 or d15:
+        return None, False, 10, [], "HTF trend incomplete/conflict (need both M5 and M15)"
+    return None, False, 0, [], "No clear HTF trend (NO TRADE)"
+
+
 # ---------------------------------------------------------------- setup 1
 def analyze_setup1(m1, m5=None, m15=None, payout=None, trend5=None, trend15=None,
-                   news_blocked=None):
+                   news_blocked=None, trend_mode="strict", min_score=None):
     cs = normalize(m1)
     result = {"setup": "sniper1", "direction": None, "score": 0, "eligible": False,
               "display_only": False, "checks_passed": [], "rejections": [],
               "score_parts": {}, "indicators": {}, "confirmation_time": None,
               "news_status": "blocked" if news_blocked else "unavailable"}
+    _ms = ENTRY_SCORE if min_score is None else max(60, min(100, int(min_score)))
+    result["trend_mode"] = trend_mode
+    result["min_score"] = _ms
     if len(cs) < 70:
         result["rejections"].append(f"Insufficient M1 data ({len(cs)}/70)")
         return result
@@ -382,18 +423,11 @@ def analyze_setup1(m1, m5=None, m15=None, payout=None, trend5=None, trend15=None
 
     d5, d15 = t5.get("direction"), t15.get("direction")
     direction = None
-    if d5 and d5 == d15:
-        direction = d5
-        parts["trend"] = 20
-        passed += ["M15 Trend", "M5 Confirmation"]
-    elif d5 and d15 and d5 != d15:
-        rej.append("M5/M15 trend conflict")
-        parts["trend"] = 10
-    elif d5 or d15:
-        rej.append("HTF trend incomplete/conflict (need both M5 and M15)")
-        parts["trend"] = 10
-    else:
-        rej.append("No clear HTF trend (NO TRADE)")
+    direction, trend_ok, _tpts, _tlabels, _trej = _trend_gate(d5, d15, trend_mode)
+    parts["trend"] = _tpts
+    passed += _tlabels
+    if _trej:
+        rej.append(_trej)
     result["indicators"].update({
         "trend_m5": d5, "trend_m15": d15,
         "trend_m5_detail": t5.get("indicators"), "trend_m15_detail": t15.get("indicators"),
@@ -540,12 +574,12 @@ def analyze_setup1(m1, m5=None, m15=None, payout=None, trend5=None, trend15=None
     score = int(round(sum(parts.values())))
     result["score"] = max(0, min(100, score))
     result["score_parts"] = parts
-    if result["score"] < 80:
-        rej.append(f"Score {result['score']} < 80")
+    if result["score"] < _ms:
+        rej.append(f"Score {result['score']} < {_ms}")
     elif result["score"] < ENTRY_SCORE:
         result["display_only"] = True
-    result["eligible"] = (direction is not None and d5 == direction and d15 == direction
-                          and not rej and result["score"] >= ENTRY_SCORE)
+    result["eligible"] = (direction is not None and trend_ok
+                          and not rej and result["score"] >= _ms)
     return result
 
 
@@ -585,12 +619,15 @@ def _impulse_ok(cs, j, atrs, call):
 
 
 def analyze_setup2(m1, m5=None, m15=None, payout=None, trend5=None, trend15=None,
-                   news_blocked=None):
+                   news_blocked=None, trend_mode="strict", min_score=None):
     cs = normalize(m1)
     result = {"setup": "sniper2", "direction": None, "score": 0, "eligible": False,
               "display_only": False, "checks_passed": [], "rejections": [],
               "score_parts": {}, "indicators": {}, "confirmation_time": None,
               "news_status": "blocked" if news_blocked else "unavailable"}
+    _ms = ENTRY_SCORE if min_score is None else max(60, min(100, int(min_score)))
+    result["trend_mode"] = trend_mode
+    result["min_score"] = _ms
     if len(cs) < 70:
         result["rejections"].append(f"Insufficient M1 data ({len(cs)}/70)")
         return result
@@ -605,18 +642,11 @@ def analyze_setup2(m1, m5=None, m15=None, payout=None, trend5=None, trend15=None
     parts = {"trend": 0, "impulse": 0, "compression": 0, "breakout": 0, "volatility": 0}
     rej, passed = result["rejections"], result["checks_passed"]
     direction = None
-    if d5 and d5 == d15:
-        direction = d5
-        parts["trend"] = 20
-        passed += ["M15 Trend", "M5 Confirmation"]
-    elif d5 and d15 and d5 != d15:
-        rej.append("M5/M15 trend conflict")
-        parts["trend"] = 10
-    elif d5 or d15:
-        rej.append("HTF trend incomplete/conflict (need both M5 and M15)")
-        parts["trend"] = 10
-    else:
-        rej.append("No clear HTF trend (NO TRADE)")
+    direction, trend_ok, _tpts, _tlabels, _trej = _trend_gate(d5, d15, trend_mode)
+    parts["trend"] = _tpts
+    passed += _tlabels
+    if _trej:
+        rej.append(_trej)
     result["indicators"].update({"trend_m5": d5, "trend_m15": d15, "atr14": atr_i,
                                  "atr_ratio": vratio})
     if direction is None:
@@ -726,22 +756,23 @@ def analyze_setup2(m1, m5=None, m15=None, payout=None, trend5=None, trend15=None
 
     result["score"] = max(0, min(100, int(round(sum(parts.values())))))
     result["score_parts"] = parts
-    if result["score"] < 80:
-        rej.append(f"Score {result['score']} < 80")
+    if result["score"] < _ms:
+        rej.append(f"Score {result['score']} < {_ms}")
     elif result["score"] < ENTRY_SCORE:
         result["display_only"] = True
-    result["eligible"] = (direction is not None and d5 == direction and d15 == direction
-                          and found is not None and not rej and result["score"] >= ENTRY_SCORE)
+    result["eligible"] = (direction is not None and trend_ok
+                          and found is not None and not rej and result["score"] >= _ms)
     return result
 
 
 def analyze_sniper(m1, m5=None, m15=None, payout=None, trend5=None, trend15=None,
-                   setup1=True, setup2=True, news_blocked=None):
+                   setup1=True, setup2=True, news_blocked=None,
+                   trend_mode="strict", min_score=None):
     results = []
     if setup1:
-        results.append(analyze_setup1(m1, m5, m15, payout, trend5, trend15, news_blocked))
+        results.append(analyze_setup1(m1, m5, m15, payout, trend5, trend15, news_blocked, trend_mode, min_score))
     if setup2:
-        results.append(analyze_setup2(m1, m5, m15, payout, trend5, trend15, news_blocked))
+        results.append(analyze_setup2(m1, m5, m15, payout, trend5, trend15, news_blocked, trend_mode, min_score))
     if not results:
         return {"setup": None, "direction": None, "score": 0, "eligible": False,
                 "display_only": False, "checks_passed": [], "rejections": ["No setup enabled"],
