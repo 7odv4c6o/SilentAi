@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -15,6 +16,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, ConversationHandler, MessageHandler, filters)
 
+import ai_client as aiclient
 import silent_sniper as sniper
 import storage
 from analysis import analyze
@@ -107,7 +109,15 @@ def _saved_reply(parsed: dict, demo: bool, chat_id: int | None = None) -> str:
 # ---------- منو ----------
 def main_menu(user: dict) -> InlineKeyboardMarkup:
     mode = "🟢 دمو" if user["is_demo"] else "🔴 واقعی"
-    auto = "⏸ توقف ترید خودکار" if user["auto_trade"] else "▶️ شروع ترید خودکار"
+    _cid = user.get("chat_id")
+    _running = bool(_cid and ((_cid in tasks and not tasks[_cid].done()) or
+                              (_cid in sniper_tasks and not sniper_tasks[_cid].done())) or user.get("auto_trade"))
+    if _running:
+        auto = "⏸ توقف ترید خودکار"
+    elif (user.get("main_engine") or "sniper") == "sniper":
+        auto = "▶️ شروع ترید خودکار (🎯 Sniper + 🤖 AI)"
+    else:
+        auto = "▶️ شروع ترید خودکار (موتور کلاسیک)"
     kb = [
         [InlineKeyboardButton(auto, callback_data="toggle_auto")],
         [InlineKeyboardButton(f"🔄 اکانت فعلی: {mode} — تغییر", callback_data="switch_mode")],
@@ -118,6 +128,7 @@ def main_menu(user: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🔍 اسکن ارزهای payout بالا", callback_data="scan_now"),
          InlineKeyboardButton("➕ اضافه کردن اکانت (SSID)", callback_data="add_account")],
         [InlineKeyboardButton("🎯 Silent Sniper V1", callback_data="sniper_panel")],
+        [InlineKeyboardButton("🤖 هوش مصنوعی — تحلیل سیگنال (AI)", callback_data="ai_panel")],
         [InlineKeyboardButton("⚙️ تنظیمات", callback_data="settings")],
     ]
     return InlineKeyboardMarkup(kb)
@@ -520,6 +531,29 @@ async def _open_paper_trade(app, chat_id: int, u: dict, scan: dict):
                                      [risk["reason"]] + list(res.get("rejections") or []))
         log.info("sniper %s %s رد شد (ریسک): %s", chat_id, scan["asset"], risk["reason"])
         return None
+    # 🤖 AI Gate — وقتی موتور اصلی Sniper است (یا تحلیل خودکار AI روشن است)،
+    # نظر AI قبل از ورود گرفته می‌شود: NO_TRADE یا جهت مخالف => معامله باز نمی‌شود.
+    ai_res = None
+    _gate_on = int(u.get("ai_gate", 1) or 0) and \
+        ((u.get("main_engine") or "sniper") == "sniper" or int(u.get("ai_auto_analyze", 0) or 0))
+    if _gate_on and aiclient.provider_order(u):
+        try:
+            _ctx0 = aiclient.context_from_analysis(scan["asset"], scan.get("payout"),
+                                                   scan.get("market_type"), res, info["entry_price"])
+            ai_res = await asyncio.wait_for(aiclient.analyze_signal(u, _ctx0), timeout=40)
+        except Exception:
+            log.exception("ai gate failed")
+            ai_res = None
+        if ai_res and ai_res.get("ok") and ai_res.get("verdict"):
+            _vdir = (ai_res["verdict"].get("verdict") or "").upper()
+            _sdir = (res.get("direction") or "").upper()
+            if _vdir == "NO_TRADE" or (_vdir in ("CALL", "PUT") and _vdir != _sdir):
+                storage.add_sniper_rejection(chat_id, scan["asset"], res.get("setup"), _sdir,
+                                             res.get("score", 0), scan.get("payout", 0),
+                                             [f"AI Gate: نظر AI برابر {_vdir} بود (مخالف اسنایپر {_sdir} یا NO_TRADE) — ورود آزمایشی لغو شد"]
+                                             + list(res.get("rejections") or []))
+                log.info("sniper %s %s با AI Gate رد شد: AI=%s Sniper=%s", chat_id, scan["asset"], _vdir, _sdir)
+                return None
     conf_key = info["conf_time"] if info["conf_time"] is not None else info["entry_ts"]
     signal_key = f"{scan['asset']}|{res.get('setup')}|{res.get('direction')}|{conf_key}"
     tid = storage.add_paper_trade(
@@ -537,6 +571,10 @@ async def _open_paper_trade(app, chat_id: int, u: dict, scan: dict):
           "expiry_time": info["entry_ts"] + 60, "market_type": scan.get("market_type", ""),
           "reasons": "\n".join(res.get("checks_passed") or [])}
     text = _sniper_signal_text(tr, res)
+    if ai_res is not None:
+        text += "\n━━━━━━━━━━━━━━━━\n" + _ai_verdict_text(ai_res, _ai_ctx_from_scan(scan))
+    elif int(u.get("ai_auto_analyze", 0) or 0) and aiclient.provider_order(u):
+        text += await _ai_attach_block(u, scan)
     msg = await app.bot.send_message(chat_id, text, reply_markup=_signal_keyboard(False))
     storage.set_paper_message(tid, msg.message_id)
     sniper_last.setdefault(chat_id, {})["last_trade_id"] = tid
@@ -779,6 +817,113 @@ async def _run_backtest_job(chat_id: int, msg_id: int, app):
 
 
 
+# ---------- هوش مصنوعی (AI) — Google AI Studio / OpenRouter ----------
+ai_last: dict[int, dict] = {}
+
+
+def _ai_status_text(u: dict, chat_id: int) -> str:
+    keys = aiclient.resolve_keys(u)
+    models = aiclient.models_for(u)
+    pref = (u.get("ai_provider") or "auto")
+    pref_fa = {"auto": "خودکار (اول Gemini، در صورت خطا OpenRouter)",
+               "google": "فقط Google AI Studio (Gemini)",
+               "openrouter": "فقط OpenRouter"}.get(pref, pref)
+    def line(prov, name):
+        k, src = keys[prov]
+        st = f"✅ {_mask_token(k)} ({'داخل ربات' if src == 'bot' else 'از ENV سرور'})" if k else "❌ ثبت نشده"
+        return f"{name}: {st} | مدل: {models[prov]}"
+    lines = [
+        "🤖 هوش مصنوعی — تحلیل سیگنال ارز",
+        "━━━━━━━━━━━━━━━━",
+        line("google", "🔵 Google AI Studio (Gemini)"),
+        line("openrouter", "🟠 OpenRouter"),
+        f"سرویس فعال: {pref_fa}",
+        f"تحلیل خودکار AI روی سیگنال‌های آزمایشی: {'✅ روشن' if int(u.get('ai_auto_analyze', 0) or 0) else '❌ خاموش'}",
+        f"🧠 AI Gate (نظر AI در تصمیم ورود): {'✅ روشن — NO_TRADE یا خلاف جهت یعنی بدون ترید' if int(u.get('ai_gate', 1) or 0) else '❌ خاموش'}",
+    ]
+    tests = (ai_last.get(chat_id, {}) or {}).get("tests") or {}
+    for prov, name in (("google", "Gemini"), ("openrouter", "OpenRouter")):
+        t = tests.get(prov)
+        if t:
+            lines.append(f"📡 آخرین تست {name}: {'✅ موفق' if t.get('ok') else '❌ ناموفق'} "
+                         f"در {t.get('latency')}s | {_fmt_ts(t.get('time'))}"
+                         + ("" if t.get("ok") else f" — {str(t.get('error') or '')[:120]}"))
+    lines.append("دکمه «🧠 تحلیل سیگنال فعلی با AI» از داده واقعی آخرین اسکن اسنایپر استفاده می‌کند.")
+    lines.append("⚠️ خروجی AI نظر تحلیلی است؛ امتیاز/اعتماد آن احتمال برد نیست و سیگنال قطعی محسوب نمی‌شود.")
+    return "\n".join(lines)
+
+
+def _ai_keyboard(u: dict) -> InlineKeyboardMarkup:
+    pref = (u.get("ai_provider") or "auto")
+    models = aiclient.models_for(u)
+    auto_on = int(u.get("ai_auto_analyze", 0) or 0)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📡 تست اتصال Gemini", callback_data="ai_test_google"),
+         InlineKeyboardButton("📡 تست اتصال OpenRouter", callback_data="ai_test_openrouter")],
+        [InlineKeyboardButton("🔑 کلید Google AI Studio", callback_data="ai_set_google"),
+         InlineKeyboardButton("🔑 کلید OpenRouter", callback_data="ai_set_openrouter")],
+        [InlineKeyboardButton("🗑 حذف کلید Gemini", callback_data="ai_del_google"),
+         InlineKeyboardButton("🗑 حذف کلید OpenRouter", callback_data="ai_del_openrouter")],
+        [InlineKeyboardButton(f"{'✅ ' if pref == 'auto' else ''}🤖 خودکار", callback_data="ai_prov_auto"),
+         InlineKeyboardButton(f"{'✅ ' if pref == 'google' else ''}Gemini", callback_data="ai_prov_google"),
+         InlineKeyboardButton(f"{'✅ ' if pref == 'openrouter' else ''}OpenRouter", callback_data="ai_prov_or")],
+        [InlineKeyboardButton(f"مدل Gemini: {models['google']} ↻", callback_data="ai_model_google"),
+         InlineKeyboardButton(f"مدل OpenRouter: {models['openrouter']} ↻", callback_data="ai_model_or")],
+        [InlineKeyboardButton("🧠 تحلیل سیگنال فعلی با AI", callback_data="ai_analyze")],
+        [InlineKeyboardButton(f"تحلیل خودکار AI روی سیگنال‌ها: {'✅ روشن' if auto_on else '❌ خاموش'}",
+                              callback_data="ai_auto")],
+        [InlineKeyboardButton(f"🧠 AI Gate در ورود: {'✅ روشن' if int(u.get('ai_gate', 1) or 0) else '❌ خاموش'}",
+                              callback_data="ai_gate")],
+        [InlineKeyboardButton("🎯 پنل Silent Sniper", callback_data="sniper_panel"),
+         InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
+    ])
+
+
+def _ai_ctx_from_scan(scan: dict) -> dict:
+    entry = scan.get("entry_candle") or {}
+    return aiclient.context_from_analysis(scan.get("asset", ""), scan.get("payout"),
+                                          scan.get("market_type"), scan.get("analysis") or {},
+                                          entry.get("open"))
+
+
+def _ai_ctx_from_last(la: dict) -> dict:
+    a = dict(la)
+    if not a.get("checks_passed") and a.get("checks"):
+        a["checks_passed"] = a.get("checks")
+    return aiclient.context_from_analysis(a.get("asset", ""), a.get("payout"), a.get("market_type"),
+                                          a, a.get("entry_price"))
+
+
+def _ai_verdict_text(res: dict, ctx: dict) -> str:
+    head = (f"🤖 تحلیل AI ({res.get('provider') or '-'} | {res.get('model') or '-'})\n"
+            f"دارایی: {_asset_display(ctx.get('asset', ''))} | امتیاز موتور: {ctx.get('score')}/100 | "
+            f"جهت موتور: {ctx.get('direction') or 'NO TRADE'}")
+    if not res.get("ok"):
+        return head + f"\n⚠️ تحلیل AI در دسترس نبود — UNKNOWN\nخطا: {str(res.get('error') or '')[:250]}"
+    v = res.get("verdict") or {}
+    verdict = v.get("verdict") or "-"
+    arrow = {"CALL": "🟢 CALL", "PUT": "🔴 PUT", "NO_TRADE": "⚪ NO TRADE"}.get(verdict, verdict)
+    lines = [head, f"نتیجه AI: {arrow} | هم‌خوانی تحلیل: {v.get('confidence')}/100 "
+                   f"(احتمال برد نیست) | زمان پاسخ: {res.get('latency')}s",
+             f"📝 {v.get('summary_fa') or '-'}"]
+    for r in (v.get("reasons_fa") or [])[:5]:
+        lines.append(f"• {r}")
+    for r in (v.get("risks_fa") or [])[:3]:
+        lines.append(f"⚠️ ریسک: {r}")
+    return "\n".join(lines)
+
+
+async def _ai_attach_block(u: dict, scan: dict) -> str:
+    """برای ضمیمه‌کردن نظر AI به پیام سیگنال آزمایشی (فقط وقتی کاربر روشن کرده باشد)."""
+    try:
+        ctx_ai = _ai_ctx_from_scan(scan)
+        res = await asyncio.wait_for(aiclient.analyze_signal(u, ctx_ai), timeout=40)
+        return "\n━━━━━━━━━━━━━━━━\n" + _ai_verdict_text(res, ctx_ai)
+    except Exception:
+        log.exception("ai attach failed")
+        return "\n━━━━━━━━━━━━━━━━\n🤖 تحلیل AI: در دسترس نبود — UNKNOWN"
+
+
 # ---------- دکمه‌ها ----------
 async def safe_edit(q, text: str, **kwargs):
     """ویرایش پیام بدون خطای «Message is not modified»."""
@@ -802,11 +947,33 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d = q.data
 
     if d == "toggle_auto":
-        if u["auto_trade"]:
-            storage.update_user(chat_id, auto_trade=0)
-            if chat_id in tasks:
+        _classic_run = chat_id in tasks and not tasks[chat_id].done()
+        _sniper_run = chat_id in sniper_tasks and not sniper_tasks[chat_id].done()
+        if _classic_run or _sniper_run or u["auto_trade"]:
+            storage.update_user(chat_id, auto_trade=0, sniper_enabled=0)
+            _sniper_quiet_stop.add(chat_id)
+            if _classic_run:
                 tasks[chat_id].cancel()
-            await safe_edit(q, "⏸ متوقف شد.", reply_markup=main_menu(storage.get_user(chat_id)))
+            if _sniper_run:
+                sniper_tasks[chat_id].cancel()
+            await safe_edit(q, "⏸ ترید خودکار متوقف شد.", reply_markup=main_menu(storage.get_user(chat_id)))
+        elif (u.get("main_engine") or "sniper") == "sniper":
+            # موتور اصلی جدید: Silent Sniper + هوش مصنوعی (فقط Paper آزمایشی)
+            if not (_creds_for(u, True)["ssid"] or _creds_for(u, False)["ssid"]):
+                await safe_edit(q,
+                    "🎯 حالت اصلی (Sniper + AI)\n❌ فریم auth ثبت نشده است.\n"
+                    "از «➕ اضافه کردن اکانت (SSID)» اول فریم دمو را بفرست، بعد دکمه شروع را بزن.",
+                    reply_markup=main_menu(u))
+                return
+            storage.update_user(chat_id, sniper_enabled=1, ai_auto_analyze=1, auto_trade=0)
+            sniper_tasks[chat_id] = asyncio.create_task(sniper_loop(chat_id, ctx.application))
+            _has_ai = bool(aiclient.provider_order(storage.get_user(chat_id)))
+            await safe_edit(q,
+                "🎯 ترید خودکار اصلی شروع شد: Silent Sniper + 🤖 هوش مصنوعی (Paper آزمایشی)\n" +
+                ("✅ AI فعال است؛ نظر AI در تصمیم ورود و پیام سیگنال لحاظ می‌شود." if _has_ai else
+                 "⚠️ کلید AI ثبت نشده است؛ فعلاً فقط اسنایپر تحلیل می‌کند. از پنل «🤖 هوش مصنوعی» کلید Google/OpenRouter را ثبت و تست کن.") +
+                "\nبرای توقف، همین دکمه را دوباره بزن.",
+                reply_markup=main_menu(storage.get_user(chat_id)))
         else:
             if not u["is_demo"]:
                 await safe_edit(q, 
@@ -958,13 +1125,29 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
              InlineKeyboardButton("≥85٪", callback_data="pay_85"),
              InlineKeyboardButton("≥80٪", callback_data="pay_80"),
              InlineKeyboardButton("همه ارزها", callback_data="pay_0")],
+            [InlineKeyboardButton(f"موتور اصلی دکمه شروع ترید: {'🎯 Sniper + 🤖 AI' if (u.get('main_engine') or 'sniper') == 'sniper' else 'کلاسیک'} ↻",
+                                  callback_data="set_engine")],
             [InlineKeyboardButton("🔙 منو", callback_data="back")],
         ])
         await safe_edit(q,
             f"⚙️ مبلغ: {u['amount']}$ | مدت: {u['duration']}s | حد ضرر روزانه: {u['daily_loss_limit']}$\n"
+            f"موتور اصلی شروع ترید: {'🎯 Silent Sniper + AI (Paper آزمایشی، با AI Gate)' if (u.get('main_engine') or 'sniper') == 'sniper' else 'موتور کلاسیک (همان مسیر قبلی دمو/واقعی)'}\n"
             f"حد نصاب اطمینان: {u['min_confidence']}٪\n"
             f"حداقل payout برای اسکن/ترید: {('≥' + str(pay_now) + '٪') if pay_now else 'همه ارزها'}",
             reply_markup=kb)
+
+    elif d == "set_engine":
+        _new = "classic" if (u.get("main_engine") or "sniper") == "sniper" else "sniper"
+        storage.update_user(chat_id, main_engine=_new)
+        await safe_edit(q,
+            "✅ موتور اصلی دکمه «شروع ترید خودکار» به‌روز شد: " +
+            ("🎯 Silent Sniper + 🤖 AI\nهمه تریدهای خودکار از تحلیل اسنایپر می‌آیند و نظر AI هم در تصمیم ورود لحاظ می‌شود (Paper آزمایشی)."
+             if _new == "sniper" else
+             "موتور کلاسیک\nدکمه شروع ترید همان مسیر قبلی (دمو پیش‌فرض؛ واقعی فقط با CONFIRM_REAL) را اجرا می‌کند.") +
+            "\nاگر ترید خودکاری در حال اجراست، برای اعمال از دکمه اصلی متوقف و دوباره شروع کن.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⚙️ تنظیمات", callback_data="settings"),
+                 InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")]]))
 
     elif d.startswith("pay_"):
         storage.update_user(chat_id, min_payout=int(d.split("_")[1]))
@@ -1225,6 +1408,138 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await client.disconnect()
 
 
+    elif d.startswith("ai_"):
+        if d == "ai_panel":
+            await safe_edit(q, _ai_status_text(u, chat_id), reply_markup=_ai_keyboard(u))
+
+        elif d in ("ai_set_google", "ai_set_openrouter"):
+            prov = "google" if d.endswith("google") else "openrouter"
+            ctx.user_data["step"] = f"ai_{prov}"
+            if prov == "google":
+                txt = ("🔵 ثبت کلید Google AI Studio (Gemini)\n━━━━━━━━━━━━━━━━\n"
+                       "۱) برو به aistudio.google.com\n"
+                       "۲) دکمه «Get API key» را بزن و یک کلید بساز\n"
+                       "۳) کلید را همینجا در یک پیام جدا بفرست (معمولاً با AIza شروع می‌شود)\n\n"
+                       "⚠️ کلید مثل رمز عبور است؛ بعد از ارسال پیامت خودکار پاک می‌شود. "
+                       "برای انصراف: /cancel")
+            else:
+                txt = ("🟠 ثبت کلید OpenRouter\n━━━━━━━━━━━━━━━━\n"
+                       "۱) برو به openrouter.ai و وارد شو\n"
+                       "۲) از بخش Keys یک کلید بساز (با sk-or- شروع می‌شود)\n"
+                       "۳) کلید را همینجا در یک پیام جدا بفرست\n\n"
+                       "⚠️ کلید مثل رمز عبور است؛ بعد از ارسال پیامت خودکار پاک می‌شود. "
+                       "برای انصراف: /cancel")
+            await safe_edit(q, txt, reply_markup=_ai_keyboard(u))
+
+        elif d in ("ai_del_google", "ai_del_openrouter"):
+            prov = "google" if d.endswith("google") else "openrouter"
+            storage.update_user(chat_id, **{f"ai_{prov}_key": ""})
+            await safe_edit(q, f"✅ کلید {'Google AI Studio' if prov == 'google' else 'OpenRouter'} حذف شد.\n\n" +
+                            _ai_status_text(storage.get_user(chat_id), chat_id),
+                            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+
+        elif d in ("ai_prov_auto", "ai_prov_google", "ai_prov_or"):
+            pref = {"ai_prov_auto": "auto", "ai_prov_google": "google", "ai_prov_or": "openrouter"}[d]
+            storage.update_user(chat_id, ai_provider=pref)
+            await safe_edit(q, _ai_status_text(storage.get_user(chat_id), chat_id),
+                            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+
+        elif d in ("ai_model_google", "ai_model_or"):
+            uu = storage.get_user(chat_id)
+            if d == "ai_model_google":
+                cur = uu.get("ai_model_google") or aiclient.GOOGLE_DEFAULT_MODEL
+                nxt = aiclient.GOOGLE_MODELS[(aiclient.GOOGLE_MODELS.index(cur) + 1) % len(aiclient.GOOGLE_MODELS)] \
+                    if cur in aiclient.GOOGLE_MODELS else aiclient.GOOGLE_MODELS[0]
+                storage.update_user(chat_id, ai_model_google=nxt)
+            else:
+                cur = uu.get("ai_model_openrouter") or aiclient.OPENROUTER_DEFAULT_MODEL
+                nxt = aiclient.OPENROUTER_MODELS[(aiclient.OPENROUTER_MODELS.index(cur) + 1) % len(aiclient.OPENROUTER_MODELS)] \
+                    if cur in aiclient.OPENROUTER_MODELS else aiclient.OPENROUTER_MODELS[0]
+                storage.update_user(chat_id, ai_model_openrouter=nxt)
+            await safe_edit(q, _ai_status_text(storage.get_user(chat_id), chat_id),
+                            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+
+        elif d == "ai_gate":
+            storage.update_user(chat_id, ai_gate=0 if int(u.get("ai_gate", 1) or 0) else 1)
+            await safe_edit(q, _ai_status_text(storage.get_user(chat_id), chat_id),
+                            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+
+        elif d == "ai_auto":
+            storage.update_user(chat_id, ai_auto_analyze=0 if int(u.get("ai_auto_analyze", 0) or 0) else 1)
+            await safe_edit(q, _ai_status_text(storage.get_user(chat_id), chat_id),
+                            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+
+        elif d in ("ai_test_google", "ai_test_openrouter"):
+            prov = "google" if d.endswith("google") else "openrouter"
+            await safe_edit(q, f"📡 در حال تست اتصال {'Gemini' if prov == 'google' else 'OpenRouter'}...")
+            key, _src = aiclient.resolve_keys(u)[prov]
+            if not key:
+                await safe_edit(q, f"❌ برای {'Google AI Studio' if prov == 'google' else 'OpenRouter'} کلیدی ثبت نشده است.\n"
+                                   "اول دکمه ثبت کلید همان سرویس را بزن و کلید را بفرست.",
+                                reply_markup=_ai_keyboard(u))
+            else:
+                model = aiclient.models_for(u)[prov]
+                res = await aiclient.test_provider(prov, key, model)
+                res["time"] = time.time()
+                ai_last.setdefault(chat_id, {}).setdefault("tests", {})[prov] = res
+                if res["ok"]:
+                    txt = (f"✅ اتصال {'Gemini' if prov == 'google' else 'OpenRouter'} برقرار است\n"
+                           f"مدل: {res['model']} | زمان پاسخ: {res['latency']}s\nپاسخ نمونه: {res['reply']}")
+                else:
+                    txt = (f"❌ اتصال {'Gemini' if prov == 'google' else 'OpenRouter'} ناموفق است\n"
+                           f"مدل: {res['model']}\nخطا: {str(res.get('error') or '')[:300]}\n"
+                           "احتمالاً کلید اشتباه/منقضی است یا سهمیه (Quota) تمام شده؛ کلید تازه بساز و دوباره تست کن.")
+                await safe_edit(q, txt + "\n\n" + _ai_status_text(storage.get_user(chat_id), chat_id),
+                                reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+
+        elif d == "ai_analyze":
+            if not aiclient.provider_order(u):
+                await safe_edit(q, "❌ هیچ کلید AI ثبت نشده است.\nاول کلید Google AI Studio یا OpenRouter را ثبت کن و «📡 تست اتصال» را بزن.",
+                                reply_markup=_ai_keyboard(u))
+            else:
+                await safe_edit(q, "🧠 در حال آماده‌سازی داده بازار و تحلیل با AI...")
+                ctx_ai = None
+                la = (sniper_last.get(chat_id, {}) or {}).get("last_analysis") or {}
+                if la.get("asset"):
+                    ctx_ai = _ai_ctx_from_last(la)
+                else:
+                    client = _make_data_client(u)
+                    if client.simulation:
+                        await safe_edit(q, "❌ برای گرفتن داده بازار، فریم auth (دمو یا واقعی) ثبت نشده است.\n"
+                                           "از «➕ اضافه کردن اکانت (SSID)» فریم بفرست، یا اول «🔍 تحلیل لحظه‌ای بازار» را در پنل اسنایپر بزن.",
+                                        reply_markup=_ai_keyboard(u))
+                        ctx_ai = None
+                    else:
+                        data_demo = bool(_creds_for(u, True)["ssid"])
+                        ok = await client.connect(timeout=15 if data_demo else 25)
+                        if not data_demo:
+                            _maybe_save_region(chat_id, u, client)
+                        if not ok:
+                            await safe_edit(q, "❌ اتصال برای دریافت داده بازار برقرار نشد (توکن Pocket Option کهنه/ردشده).",
+                                            reply_markup=_ai_keyboard(u))
+                        else:
+                            collected = await _sniper_collect(client, u, {})
+                            scans = collected.get("scans") or []
+                            if scans:
+                                scans_sorted = sorted(scans, key=lambda s: (bool(s["analysis"].get("eligible")),
+                                                                             s["analysis"].get("score") or 0), reverse=True)
+                                ctx_ai = _ai_ctx_from_scan(scans_sorted[0])
+                                sniper_last.setdefault(chat_id, {})["last_analysis"] = {
+                                    "asset": scans_sorted[0]["asset"], "payout": scans_sorted[0].get("payout"),
+                                    **(scans_sorted[0]["analysis"] or {})}
+                            else:
+                                await safe_edit(q, "⚪ در اسکن لحظه‌ای هیچ دارایی هم‌جهتی با روند M5/M15 پیدا نشد؛ داده‌ای برای تحلیل AI نیست.\n"
+                                                   "کمی صبر کن یا از پنل اسنایپر «تحلیل لحظه‌ای بازار» را بزن.",
+                                                reply_markup=_ai_keyboard(u))
+                        await client.disconnect()
+                if ctx_ai is not None:
+                    res = await aiclient.analyze_signal(u, ctx_ai)
+                    ai_last.setdefault(chat_id, {})["last_verdict"] = res
+                    await safe_edit(q, _ai_verdict_text(res, ctx_ai) +
+                                    "\n\nاین تحلیل فقط نظر AI روی داده واقعی موتور است و جایگزین هیچ تضمینی نیست.",
+                                    reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+
+
     elif d == "back":
         await safe_edit(q, "منو:", reply_markup=main_menu(u))
 
@@ -1252,6 +1567,28 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             tasks[chat_id] = asyncio.create_task(trade_loop(chat_id, ctx.application))
             await update.message.reply_text("🔴 ترید خودکار واقعی شروع شد. مراقب سرمایه‌ات باش!",
                                             reply_markup=main_menu(storage.get_user(chat_id)))
+        return
+
+    if step in ("ai_google", "ai_openrouter"):
+        prov = "google" if step == "ai_google" else "openrouter"
+        parts = text.split()
+        key = parts[0] if parts else ""
+        if len(key) < 20 or (prov == "openrouter" and not key.startswith("sk-or-")):
+            await update.message.reply_text(
+                "⚠️ این شبیه کلید معتبر نیست (طول کم یا پیشوند اشتباه است).\n"
+                + ("کلید OpenRouter با sk-or- شروع می‌شود. " if prov == "openrouter" else "کلید Google AI Studio معمولاً با AIza شروع می‌شود. ")
+                + "دوباره بفرست یا /cancel بزن.")
+            return
+        storage.update_user(chat_id, **{f"ai_{prov}_key": key})
+        ctx.user_data["step"] = None
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        await update.message.reply_text(
+            f"✅ کلید {'Google AI Studio' if prov == 'google' else 'OpenRouter'} ثبت شد: {_mask_token(key)}\n"
+            "حالا برگرد به پنل هوش مصنوعی و «📡 تست اتصال» همان سرویس را بزن.",
+            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
         return
 
     if step == "ssid":
@@ -1366,7 +1703,11 @@ async def log_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if update.callback_query is not None:
             log.info("🔘 CALLBACK RECEIVED: %s", update.callback_query.data)
         elif update.message is not None and update.message.text:
-            log.info("💬 MESSAGE RECEIVED: %s", update.message.text[:40])
+            _t = update.message.text
+            if re.search(r"(AIza[0-9A-Za-z_-]{8,}|sk-or-[0-9A-Za-z_-]{8,})", _t):
+                log.info("💬 MESSAGE RECEIVED: ***AI-KEY***")
+            else:
+                log.info("💬 MESSAGE RECEIVED: %s", _t[:40])
     except Exception:
         pass
 
