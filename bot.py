@@ -286,6 +286,8 @@ def _sniper_settings_keyboard(u: dict) -> InlineKeyboardMarkup:
          InlineKeyboardButton("≥85٪", callback_data="sniper_pay85"),
          InlineKeyboardButton("≥90٪", callback_data="sniper_pay90")],
         [InlineKeyboardButton(f"⚡ سطح تحلیل: {_level_cfg(u)[2]} ↻", callback_data="sniper_level")],
+        [InlineKeyboardButton(f"📡 پایش زنده روی هر ارز: {'✅ روشن' if int(u.get('live_feed', 1) or 0) else '❌ خاموش'} ↻",
+                              callback_data="sniper_feed")],
         [InlineKeyboardButton("🔍 تحلیل لحظه‌ای بازار", callback_data="sniper_scan")],
         [InlineKeyboardButton("🎯 پنل استراتژی", callback_data="sniper_panel"),
          InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
@@ -314,6 +316,69 @@ def _signal_keyboard(closed: bool = False) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+# ---------- پایش زنده (نمایش لحظه‌ای تحلیل روی هر ارز) ----------
+async def _feed_send(app, chat_id: int, kind: str, text: str):
+    """پیام پایش زنده: بار اول ساخته می‌شود، دفعات بعد همان پیام ویرایش می‌شود (بدون اسپم)."""
+    store = sniper_last if kind == "sniper" else ai_last
+    d = store.setdefault(chat_id, {})
+    if d.get("feed_text") == text:
+        return
+    d["feed_text"] = text
+    u = storage.get_user(chat_id)
+    kb = _sniper_keyboard(u) if kind == "sniper" else _ai_keyboard(u)
+    try:
+        if d.get("feed_msg"):
+            await app.bot.edit_message_text(text, chat_id=chat_id, message_id=d["feed_msg"], reply_markup=kb)
+        else:
+            msg = await app.bot.send_message(chat_id, text, reply_markup=kb)
+            d["feed_msg"] = msg.message_id
+    except Exception:
+        d.pop("feed_msg", None)  # پیام پاک/نامعتبر شد؛ دفعه بعد دوباره ساخته می‌شود
+
+
+def _sniper_feed_text(collected: dict, u: dict, opened_tid=None) -> str:
+    lines = [f"📡 پایش زنده — ستاپ Sniper | {_fmt_ts(time.time())}",
+             f"⚡ سطح: {_level_cfg(u)[2]} | ⏱ مدت اسکن قبلی: {collected.get('duration')}s | "
+             f"ارز بررسی‌شده: {collected.get('universe')} | هم‌جهت روند: {collected.get('aligned')}"]
+    scans = sorted(collected.get("scans") or [], key=lambda s: (s["analysis"].get("score") or 0), reverse=True)
+    if not scans:
+        lines.append("🔍 در این دور ارزی هم‌جهت با روندِ این سطح پیدا نشد (بدون ترید).")
+    for sc in scans[:8]:
+        res = sc.get("analysis") or {}
+        if res.get("eligible"):
+            tag = "✅ مجاز ورود"
+        elif res.get("display_only"):
+            tag = "👀 فقط نمایش"
+        else:
+            tag = "بدون ترید"
+        reason = (res.get("rejections") or [""])[0]
+        line = (f"• {_asset_display(sc.get('asset', ''))}: {res.get('direction') or 'NO TRADE'} | "
+                f"امتیاز {res.get('score')}/100 | {tag}")
+        if reason and not res.get("eligible"):
+            line += f" — {reason}"
+        lines.append(line)
+    if opened_tid:
+        lines.append("✅ همین الان یک ترید آزمایشی باز شد (پیام سیگنال بالا را ببین).")
+    return "\n".join(lines)
+
+
+def _ai_feed_text(rows: list, opened_asset=None) -> str:
+    lines = [f"🤖 پایش زنده — تحلیل هوش مصنوعی | {_fmt_ts(time.time())}"]
+    if not rows:
+        lines.append("🧠 در حال تحلیل ارزها با AI... (داده بازار گرفته می‌شود)")
+        return "\n".join(lines)
+    for r in rows[:8]:
+        if opened_asset and r.get("asset") == opened_asset:
+            tag = "✅ ترید باز شد"
+        elif r.get("verdict") in ("CALL", "PUT") and (r.get("conf") or 0) >= 60:
+            tag = "🎯 کاندید"
+        else:
+            tag = "بدون ترید"
+        lines.append(f"• {_asset_display(r.get('asset', ''))}: {r.get('verdict')} | اعتماد AI: {r.get('conf')}٪ | "
+                     f"{r.get('provider') or '-'} | {tag}")
+    return "\n".join(lines)
+
+
 def _sniper_panel_text(chat_id: int, u: dict) -> str:
     bal = storage.paper_balance(chat_id)
     running = (chat_id in sniper_tasks and not sniper_tasks[chat_id].done()) or \
@@ -326,6 +391,7 @@ def _sniper_panel_text(chat_id: int, u: dict) -> str:
         f"ستاپ ۱ (Liquidity Sweep): {'✅ فعال' if u.get('sniper_setup1', 1) else '❌ غیرفعال'}\n"
         f"ستاپ ۲ (Trend Compression): {'✅ فعال' if u.get('sniper_setup2', 1) else '❌ غیرفعال'}\n"
         f"⚡ سطح تحلیل: {_level_cfg(u)[2]}\n"
+        f"📡 پایش زنده روی هر ارز: {'✅ روشن' if int(u.get('live_feed', 1) or 0) else '❌ خاموش'}\n"
         "تایم‌فریم‌ها: M1 ورودی | M5 تأیید | M15 روند\n"
         "انقضا: ثابت ۶۰ ثانیه | مارتینگل: غیرفعال | Repaint: غیرفعال\n"
         f"حداقل Payout اسکن: {max(80, int(u.get('min_payout', 90) or 80))}٪\n"
@@ -700,6 +766,8 @@ async def sniper_loop(chat_id: int, app):
         "🎯 Silent Sniper V1 شروع شد — تحلیل Paper Trading فعال است.\\n"
         f"منبع داده: {'دمو' if data_demo else 'واقعی'} | سرور: {client.connected_region or '-'}",
         reply_markup=_sniper_keyboard(storage.get_user(chat_id)))
+    sniper_last[chat_id]["feed_msg"] = None
+    sniper_last[chat_id]["feed_text"] = None
     stopped_msg_sent = False
     try:
         while storage.get_user(chat_id).get("sniper_enabled"):
@@ -709,6 +777,9 @@ async def sniper_loop(chat_id: int, app):
                 sniper_last[chat_id]["status"] = "open_trade"
                 await asyncio.sleep(3)
                 continue
+            if int(u.get("live_feed", 1) or 0):
+                await _feed_send(app, chat_id, "sniper",
+                                 f"📡 پایش زنده — ستاپ Sniper\n🔍 در حال اسکن بازار... | {_fmt_ts(time.time())}")
             collected = await _sniper_collect(client, u, trend_cache)
             sniper_last[chat_id].update({"time": time.time(), "universe": collected["universe"],
                                          "aligned": collected["aligned"], "min_pay": collected["min_pay"],
@@ -722,10 +793,13 @@ async def sniper_loop(chat_id: int, app):
                     candidates.append(scan)
                 else:
                     _record_rejection(chat_id, scan)
+            _opened_tid = None
             if candidates:
                 best = max(candidates, key=lambda s: (s["analysis"].get("score") or 0,
                                                       s.get("payout") or 0))
-                await _open_paper_trade(app, chat_id, u, best)
+                _opened_tid = await _open_paper_trade(app, chat_id, u, best)
+            if int(u.get("live_feed", 1) or 0):
+                await _feed_send(app, chat_id, "sniper", _sniper_feed_text(collected, u, _opened_tid))
             await asyncio.sleep(3)
     except asyncio.CancelledError:
         pass
@@ -822,6 +896,8 @@ async def ai_trade_loop(chat_id: int, app):
         f"منبع داده: {'دمو' if data_demo else 'واقعی'} | سرور: {client.connected_region or '-'}\n"
         "زمان ورود و انقضای ۶۰ ثانیه‌ای هر ترید خودکار مشخص می‌شود.",
         reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+    ai_last.setdefault(chat_id, {})["feed_msg"] = None
+    ai_last[chat_id]["feed_text"] = None
     evaluated: dict = {}
     try:
         while True:
@@ -860,8 +936,12 @@ async def ai_trade_loop(chat_id: int, app):
                         evaluated[r["asset"]] = r.get("conf_time")
                     return r
 
+            if int(u.get("live_feed", 1) or 0):
+                await _feed_send(app, chat_id, "ai",
+                                 f"🤖 پایش زنده — تحلیل هوش مصنوعی\n🧠 در حال تحلیل {len(items)} ارز با AI... | {_fmt_ts(time.time())}")
             results = await asyncio.gather(*[_eval(it) for it in items])
             cands = []
+            rows = []
             best_note = None
             for r in results:
                 if not r:
@@ -872,6 +952,8 @@ async def ai_trade_loop(chat_id: int, app):
                 conf = int(v.get("confidence") or 0) if vdir in ("CALL", "PUT") else 0
                 note = {"asset": r["asset"], "verdict": vdir or "UNKNOWN", "conf": conf,
                         "provider": res.get("provider"), "time": time.time()}
+                rows.append({"asset": r["asset"], "verdict": vdir or "UNKNOWN", "conf": conf,
+                             "provider": res.get("provider")})
                 if best_note is None or conf > best_note["conf"]:
                     best_note = note
                 if vdir in ("CALL", "PUT") and conf >= min_conf:
@@ -880,6 +962,7 @@ async def ai_trade_loop(chat_id: int, app):
                 "time": time.time(), "universe": len(items), "best": best_note,
                 "candidates": len(cands), "min_conf": min_conf}
             ai_last[chat_id]["ai_status"] = "scanning"
+            _opened_asset = None
             if cands:
                 cands.sort(key=lambda x: x[0], reverse=True)
                 conf, r = cands[0]
@@ -912,6 +995,9 @@ async def ai_trade_loop(chat_id: int, app):
                     ai_last[chat_id]["last_verdict"] = res
                     ai_last[chat_id]["ai_status"] = "trade_opened"
                     log.info("ai paper trade #%s %s %s conf=%s", tid, r["asset"], vdir, conf)
+                    _opened_asset = r["asset"]
+            if int(u.get("live_feed", 1) or 0):
+                await _feed_send(app, chat_id, "ai", _ai_feed_text(rows, _opened_asset))
             await asyncio.sleep(12)
     except asyncio.CancelledError:
         pass
@@ -1460,6 +1546,14 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             uu = storage.get_user(chat_id)
             await safe_edit(q,
                 f"✅ تنظیمات به‌روز شد.\nستاپ ۱: {'✅' if uu.get('sniper_setup1', 1) else '❌'} | ستاپ ۲: {'✅' if uu.get('sniper_setup2', 1) else '❌'}",
+                reply_markup=_sniper_settings_keyboard(uu))
+
+        elif d == "sniper_feed":
+            storage.update_user(chat_id, live_feed=0 if int(u.get("live_feed", 1) or 0) else 1)
+            uu = storage.get_user(chat_id)
+            await safe_edit(q,
+                f"📡 پایش زنده روی هر ارز: {'✅ روشن شد' if int(uu.get('live_feed', 1) or 0) else '❌ خاموش شد'}.\n"
+                "وقتی تحلیل در حال اجراست، حرکت بین ارزها و نتیجه هر تحلیل در یک پیام زنده همین چت نمایش داده می‌شود.",
                 reply_markup=_sniper_settings_keyboard(uu))
 
         elif d == "sniper_level":
