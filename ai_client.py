@@ -158,8 +158,9 @@ def build_prompt(ctx: dict) -> str:
         "",
         "DATA:",
         f"- Asset: {ctx.get('asset')} | Market: {ctx.get('market_type') or '-'} | Payout: {ctx.get('payout')}%",
-        f"- Rule-based engine verdict: direction={ctx.get('direction') or 'NO TRADE'}, setup={ctx.get('setup')}, "
-        f"score={ctx.get('score')}/100, eligible={ctx.get('eligible')}",
+        (f"- Mode: AI-only analysis (no rule-based setup verdict)" if ctx.get('setup') == 'ai' else
+         f"- Rule-based engine verdict: direction={ctx.get('direction') or 'NO TRADE'}, setup={ctx.get('setup')}, "
+         f"score={ctx.get('score')}/100, eligible={ctx.get('eligible')}"),
         f"- Passed conditions: {'; '.join(ctx.get('checks') or []) or '-'}",
         f"- Rejected because: {'; '.join(ctx.get('rejections') or []) or 'none'}",
         f"- Trend M5: {ctx.get('trend_m5') or '-'} | Trend M15: {ctx.get('trend_m15') or '-'}",
@@ -169,6 +170,8 @@ def build_prompt(ctx: dict) -> str:
         f"ADX14: {f(ind.get('adx', ind.get('adx_m15')), 1)}",
         f"- Pattern: {ind.get('pattern') or '-'} | Structure M1 bullish={ind.get('structure_m1', {}).get('bullish') if isinstance(ind.get('structure_m1'), dict) else '-'}",
         f"- Entry price: {ctx.get('entry_price') or '-'} | News filter: {ctx.get('news_status') or 'UNKNOWN'}",
+        *([f"- Recent closed M1 closes (oldest to newest): {', '.join(str(x) for x in ctx.get('last_closes') or [])}"]
+          if ctx.get('last_closes') else []),
         "",
         "Respond with ONLY a JSON object (no markdown fences) in this exact shape:",
         '{"verdict": "CALL" | "PUT" | "NO_TRADE", "confidence": <0-100 agreement of your analysis, NOT win probability>, '

@@ -64,13 +64,21 @@ class MainEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(u["main_engine"], "sniper")
         self.assertEqual(u["ai_gate"], 1)
         texts = self.menu_button_texts(u)
-        self.assertTrue(any("Sniper + 🤖 AI" in t for t in texts), texts)
+        self.assertTrue(any("ستاپ Sniper" in t for t in texts), texts)
         storage.update_user(self.chat, main_engine="classic")
         texts = self.menu_button_texts(storage.get_user(self.chat))
         self.assertTrue(any("موتور کلاسیک" in t for t in texts), texts)
 
-    async def test_main_start_requires_ssid(self):
-        t, _ = await self.press("toggle_auto")
+    async def test_main_start_shows_mode_choice(self):
+        t, kb = await self.press("toggle_auto")
+        self.assertIn("با کدام روش ترید کنم؟", t)
+        datas = [b.callback_data for row in kb.inline_keyboard for b in row]
+        self.assertIn("mode_setup", datas)
+        self.assertIn("mode_ai", datas)
+        self.assertEqual(storage.get_user(self.chat)["sniper_enabled"], 0)
+
+    async def test_mode_setup_requires_ssid(self):
+        t, _ = await self.press("mode_setup")
         self.assertIn("فریم auth", t)
         self.assertEqual(storage.get_user(self.chat)["sniper_enabled"], 0)
         self.assertNotIn(self.chat, self.bot.sniper_tasks)
@@ -82,7 +90,8 @@ class MainEngineTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(3600)
 
         with mock.patch.object(self.bot, "sniper_loop", fake_loop):
-            t, _ = await self.press("toggle_auto")
+            await self.press("toggle_auto")  # صفحه انتخاب روش
+            t, _ = await self.press("mode_setup")
             await asyncio.sleep(0)
             self.assertIn("Silent Sniper", t)
             u = storage.get_user(self.chat)

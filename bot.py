@@ -30,6 +30,7 @@ TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 tasks: dict[int, asyncio.Task] = {}
 sniper_tasks: dict[int, asyncio.Task] = {}
 sniper_last: dict[int, dict] = {}
+ai_tasks: dict[int, asyncio.Task] = {}
 _sniper_quiet_stop: set[int] = set()
 _backtest_running: set[int] = set()
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
@@ -111,11 +112,13 @@ def main_menu(user: dict) -> InlineKeyboardMarkup:
     mode = "🟢 دمو" if user["is_demo"] else "🔴 واقعی"
     _cid = user.get("chat_id")
     _running = bool(_cid and ((_cid in tasks and not tasks[_cid].done()) or
-                              (_cid in sniper_tasks and not sniper_tasks[_cid].done())) or user.get("auto_trade"))
+                              (_cid in sniper_tasks and not sniper_tasks[_cid].done()) or
+                              (_cid in ai_tasks and not ai_tasks[_cid].done())) or user.get("auto_trade"))
     if _running:
         auto = "⏸ توقف ترید خودکار"
     elif (user.get("main_engine") or "sniper") == "sniper":
-        auto = "▶️ شروع ترید خودکار (🎯 Sniper + 🤖 AI)"
+        auto = ("▶️ شروع ترید خودکار (🤖 هوش مصنوعی)" if (user.get("trade_mode") or "setup") == "ai"
+                else "▶️ شروع ترید خودکار (🎯 ستاپ Sniper)")
     else:
         auto = "▶️ شروع ترید خودکار (موتور کلاسیک)"
     kb = [
@@ -313,7 +316,8 @@ def _signal_keyboard(closed: bool = False) -> InlineKeyboardMarkup:
 
 def _sniper_panel_text(chat_id: int, u: dict) -> str:
     bal = storage.paper_balance(chat_id)
-    running = chat_id in sniper_tasks and not sniper_tasks[chat_id].done()
+    running = (chat_id in sniper_tasks and not sniper_tasks[chat_id].done()) or \
+        (chat_id in ai_tasks and not ai_tasks[chat_id].done())
     st = ("🟢 در حال تحلیل" if running else ("🟡 فعال (در انتظار اجرا)" if u.get("sniper_enabled") else "🔴 متوقف"))
     return (
         "🎯 SILENT SNIPER V1 — پنل استراتژی\n"
@@ -522,8 +526,9 @@ def _sniper_signal_text(tr: dict, analysis: dict | None = None, result_block: st
         pay_txt = f"{float(pay):g}"
     except Exception:
         pay_txt = "-"
+    _title = "🤖 AI TRADE — هوش مصنوعی" if (tr.get("setup") or "") == "ai" else "🎯 SILENT SNIPER V1"
     lines = [
-        "🎯 SILENT SNIPER V1",
+        _title,
         "━━━━━━━━━━━━━━━━",
         f"💱 Asset: {_asset_display(tr.get('asset',''))} ({tr.get('asset','')})",
         f"{arrow} Direction: {direction}",
@@ -741,6 +746,183 @@ async def sniper_loop(chat_id: int, app):
         _sniper_quiet_stop.discard(chat_id)
 
 
+# ---------- ترید با هوش مصنوعی (AI Trade Mode) ----------
+async def _ai_eval_asset(client, u, item):
+    """یک دارایی را با داده واقعی (M1/M5/M15) برای AI می‌سازد و نظر AI را می‌گیرد."""
+    asset = item["asset"]
+    payout = item.get("payout", 0)
+    m1 = await client.get_candles(asset, 60, 170, min_count=80, wait_seconds=3)
+    if len(m1) < 75:
+        return None
+    closed = m1[:-1]
+    forming = m1[-1]
+    m5 = await client.get_candles(asset, 300, 130, min_count=60, wait_seconds=3)
+    m15 = await client.get_candles(asset, 900, 90, min_count=50, wait_seconds=3)
+    closed5 = m5[:-1] if len(m5) > 1 else m5
+    closed15 = m15[:-1] if len(m15) > 1 else m15
+    try:
+        t5 = sniper.trend_for(closed5, "M5")
+        t15 = sniper.trend_for(closed15, "M15")
+    except Exception:
+        t5, t15 = {"direction": None, "indicators": {}}, {"direction": None, "indicators": {}}
+    cs = sniper.normalize(closed)
+    closes = [c["close"] for c in cs]
+    i = len(cs) - 1
+    rsis = sniper.rsi_series(closes, 14)
+    atrs = sniper.atr_series(cs, 14)
+    adxs = sniper.adx_series(cs, 14)
+    ind = {
+        "price": closes[i],
+        "ema20": sniper.ema_series(closes, 20)[i],
+        "ema50": sniper.ema_series(closes, 50)[i],
+        "ema200": sniper.ema_series(closes, 200)[i] if len(closes) >= 200 else sniper.ema_series(closes, 50)[i],
+        "rsi": rsis[i], "rsi_prev": rsis[i - 1] if i >= 1 else None,
+        "atr14": atrs[i], "adx_m1": adxs[i],
+        "adx_m5": (t5.get("indicators") or {}).get("adx"),
+        "adx_m15": (t15.get("indicators") or {}).get("adx"),
+        "trend_m5": t5.get("direction"), "trend_m15": t15.get("direction"),
+    }
+    ctx = {
+        "asset": asset, "payout": payout,
+        "market_type": sniper.classify_market(asset, item.get("is_otc")),
+        "direction": None, "setup": "ai", "score": None, "eligible": None,
+        "checks": [], "rejections": [],
+        "trend_m5": t5.get("direction"), "trend_m15": t15.get("direction"),
+        "indicators": ind, "entry_price": forming.get("open"),
+        "last_closes": [round(float(c["close"]), 6) for c in cs[-12:]],
+        "news_status": "unavailable",
+    }
+    res = await aiclient.analyze_signal(u, ctx, timeout=25)
+    return {"asset": asset, "payout": payout, "ctx": ctx, "res": res,
+            "conf_time": closed[-1].get("time"), "forming": forming}
+
+
+async def ai_trade_loop(chat_id: int, app):
+    """حالت ترید با هوش مصنوعی: AI بازار را تحلیل می‌کند، سیگنال می‌فرستد و ترید Paper باز می‌کند."""
+    u0 = storage.get_user(chat_id)
+    client = _make_data_client(u0)
+    data_demo = bool(_creds_for(u0, True)["ssid"])
+    if client.simulation:
+        await app.bot.send_message(chat_id,
+            "🤖 حالت ترید با هوش مصنوعی\n❌ فریم auth دمو یا واقعی ثبت نشده است.\n"
+            "از «➕ اضافه کردن اکانت (SSID)» فریم را بفرست، بعد شروع کن.",
+            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+        return
+    ok = await client.connect(timeout=15 if data_demo else 25)
+    if not data_demo:
+        _maybe_save_region(chat_id, u0, client)
+    if not ok:
+        await app.bot.send_message(chat_id,
+            "🤖 حالت ترید با هوش مصنوعی\n❌ اتصال برای دریافت داده برقرار نشد (توکن کهنه/ردشده). فریم تازه بفرست.",
+            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+        ai_tasks.pop(chat_id, None)
+        return
+    await app.bot.send_message(chat_id,
+        "🤖 ترید با هوش مصنوعی شروع شد (Paper آزمایشی)\n"
+        f"منبع داده: {'دمو' if data_demo else 'واقعی'} | سرور: {client.connected_region or '-'}\n"
+        "زمان ورود و انقضای ۶۰ ثانیه‌ای هر ترید خودکار مشخص می‌شود.",
+        reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+    evaluated: dict = {}
+    try:
+        while True:
+            u = storage.get_user(chat_id)
+            await _close_due_paper_trades(client, chat_id, app)
+            if storage.get_open_paper_trade(chat_id):
+                ai_last.setdefault(chat_id, {})["ai_status"] = "open_trade"
+                await asyncio.sleep(3)
+                continue
+            risk = _sniper_risk(chat_id, u)
+            if not risk["ok"]:
+                ai_last.setdefault(chat_id, {})["ai_status"] = f"risk_stop: {risk['reason']}"
+                await asyncio.sleep(15)
+                continue
+            min_pay = max(80, int(u.get("min_payout", 90) or 80))
+            min_conf = int(u.get("ai_min_conf", 70) or 70)
+            catalog = await client.get_asset_catalog()
+            items = sorted((c for c in catalog if c.get("active") and int(c.get("payout") or 0) >= min_pay),
+                           key=lambda x: x.get("payout", 0), reverse=True)[:6]
+            if not items:
+                ai_last.setdefault(chat_id, {})["ai_status"] = "no_assets"
+                await asyncio.sleep(15)
+                continue
+            sem = asyncio.Semaphore(3)
+
+            async def _eval(item):
+                async with sem:
+                    try:
+                        r = await _ai_eval_asset(client, u, item)
+                    except Exception:
+                        log.exception("ai eval %s", item.get("asset"))
+                        return None
+                    if r and evaluated.get(r["asset"]) == r.get("conf_time"):
+                        return None  # همان کندل بسته قبلاً تحلیل شده؛ تماس تکراری با AI نه
+                    if r:
+                        evaluated[r["asset"]] = r.get("conf_time")
+                    return r
+
+            results = await asyncio.gather(*[_eval(it) for it in items])
+            cands = []
+            best_note = None
+            for r in results:
+                if not r:
+                    continue
+                res, ctx = r["res"], r["ctx"]
+                v = (res.get("verdict") or {}) if res.get("ok") else {}
+                vdir = (v.get("verdict") or "").upper()
+                conf = int(v.get("confidence") or 0) if vdir in ("CALL", "PUT") else 0
+                note = {"asset": r["asset"], "verdict": vdir or "UNKNOWN", "conf": conf,
+                        "provider": res.get("provider"), "time": time.time()}
+                if best_note is None or conf > best_note["conf"]:
+                    best_note = note
+                if vdir in ("CALL", "PUT") and conf >= min_conf:
+                    cands.append((conf, r))
+            ai_last.setdefault(chat_id, {})["ai_scan"] = {
+                "time": time.time(), "universe": len(items), "best": best_note,
+                "candidates": len(cands), "min_conf": min_conf}
+            ai_last[chat_id]["ai_status"] = "scanning"
+            if cands:
+                cands.sort(key=lambda x: x[0], reverse=True)
+                conf, r = cands[0]
+                res, ctx = r["res"], r["ctx"]
+                v = res["verdict"]
+                vdir = (v.get("verdict") or "").upper()
+                forming = r["forming"] or {}
+                et = forming.get("time")
+                now = time.time()
+                entry_ts = int(et) if (et is not None and abs(int(et) - now) <= 7200) else int(now // 60 * 60)
+                entry_price = float(forming.get("open") or 0)
+                reasons = [f"AI verdict: {vdir} (confidence {conf})", str(v.get("summary_fa") or "")]
+                reasons += [str(x) for x in (v.get("reasons_fa") or [])]
+                signal_key = f"{r['asset']}|ai|{vdir}|{r.get('conf_time')}"
+                tid = storage.add_paper_trade(
+                    chat_id, r["asset"], vdir, "ai", conf, risk["amount"], r["payout"],
+                    entry_price, entry_ts, entry_ts + 60, ctx.get("market_type", ""),
+                    signal_key, [x for x in reasons if x])
+                if tid:
+                    storage.sniper_touch_trade(chat_id, entry_ts)
+                    tr = {"id": tid, "asset": r["asset"], "direction": vdir, "setup": "ai",
+                          "score": conf, "amount": risk["amount"], "payout": r["payout"],
+                          "entry_price": entry_price, "entry_time": entry_ts,
+                          "expiry_time": entry_ts + 60, "market_type": ctx.get("market_type", ""),
+                          "reasons": "\n".join([x for x in reasons if x])}
+                    text = _sniper_signal_text(tr, None)
+                    text += "\n━━━━━━━━━━━━━━━━\n" + _ai_verdict_text(res, ctx)
+                    msg = await app.bot.send_message(chat_id, text, reply_markup=_signal_keyboard(False))
+                    storage.set_paper_message(tid, msg.message_id)
+                    ai_last[chat_id]["last_verdict"] = res
+                    ai_last[chat_id]["ai_status"] = "trade_opened"
+                    log.info("ai paper trade #%s %s %s conf=%s", tid, r["asset"], vdir, conf)
+            await asyncio.sleep(12)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        ai_tasks.pop(chat_id, None)
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
 def _format_report(rep: dict, title: str, note: str | None = None) -> str:
     fa_status = {"insufficient": "نمونه ناکافی", "low": "نمونه کم (احتیاط)", "ok": "قابل اتکا"}
     lines = [title, "━━━━━━━━━━━━━━━━",
@@ -873,6 +1055,7 @@ def _ai_status_text(u: dict, chat_id: int) -> str:
         f"سرویس فعال: {pref_fa}",
         f"تحلیل خودکار AI روی سیگنال‌های آزمایشی: {'✅ روشن' if int(u.get('ai_auto_analyze', 0) or 0) else '❌ خاموش'}",
         f"🧠 AI Gate (نظر AI در تصمیم ورود): {'✅ روشن — NO_TRADE یا خلاف جهت یعنی بدون ترید' if int(u.get('ai_gate', 1) or 0) else '❌ خاموش'}",
+        f"🎯 حداقل اعتماد AI برای باز کردن ترید (حالت AI): {int(u.get('ai_min_conf', 70) or 70)}٪",
     ]
     tests = (ai_last.get(chat_id, {}) or {}).get("tests") or {}
     for prov, name in (("google", "Gemini"), ("openrouter", "OpenRouter")):
@@ -881,6 +1064,12 @@ def _ai_status_text(u: dict, chat_id: int) -> str:
             lines.append(f"📡 آخرین تست {name}: {'✅ موفق' if t.get('ok') else '❌ ناموفق'} "
                          f"در {t.get('latency')}s | {_fmt_ts(t.get('time'))}"
                          + ("" if t.get("ok") else f" — {str(t.get('error') or '')[:120]}"))
+    _scan = (ai_last.get(chat_id, {}) or {}).get("ai_scan") or {}
+    if _scan:
+        _best = _scan.get("best") or {}
+        lines.append(f"🤖 آخرین اسکن حالت AI: {_fmt_ts(_scan.get('time'))} | دارایی بررسی‌شده: {_scan.get('universe')} | "
+                     f"بهترین نظر: {_best.get('asset') or '-'} {_best.get('verdict') or '-'} ({_best.get('conf') or 0}٪) | "
+                     f"کاندید ترید: {_scan.get('candidates')}")
     lines.append("دکمه «🧠 تحلیل سیگنال فعلی با AI» از داده واقعی آخرین اسکن اسنایپر استفاده می‌کند.")
     lines.append("⚠️ خروجی AI نظر تحلیلی است؛ امتیاز/اعتماد آن احتمال برد نیست و سیگنال قطعی محسوب نمی‌شود.")
     return "\n".join(lines)
@@ -909,6 +1098,8 @@ def _ai_keyboard(u: dict) -> InlineKeyboardMarkup:
                               callback_data="ai_auto")],
         [InlineKeyboardButton(f"🧠 AI Gate در ورود: {'✅ روشن' if int(u.get('ai_gate', 1) or 0) else '❌ خاموش'}",
                               callback_data="ai_gate")],
+        [InlineKeyboardButton(f"🎯 حداقل اعتماد AI برای ترید: {int(u.get('ai_min_conf', 70) or 70)}٪ ↻",
+                              callback_data="ai_minconf")],
         [InlineKeyboardButton("🎯 پنل Silent Sniper", callback_data="sniper_panel"),
          InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
     ])
@@ -984,31 +1175,33 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if d == "toggle_auto":
         _classic_run = chat_id in tasks and not tasks[chat_id].done()
         _sniper_run = chat_id in sniper_tasks and not sniper_tasks[chat_id].done()
-        if _classic_run or _sniper_run or u["auto_trade"]:
+        _ai_run = chat_id in ai_tasks and not ai_tasks[chat_id].done()
+        if _classic_run or _sniper_run or _ai_run or u["auto_trade"]:
             storage.update_user(chat_id, auto_trade=0, sniper_enabled=0)
             _sniper_quiet_stop.add(chat_id)
             if _classic_run:
                 tasks[chat_id].cancel()
             if _sniper_run:
                 sniper_tasks[chat_id].cancel()
+            if _ai_run:
+                ai_tasks[chat_id].cancel()
             await safe_edit(q, "⏸ ترید خودکار متوقف شد.", reply_markup=main_menu(storage.get_user(chat_id)))
         elif (u.get("main_engine") or "sniper") == "sniper":
-            # موتور اصلی جدید: Silent Sniper + هوش مصنوعی (فقط Paper آزمایشی)
-            if not (_creds_for(u, True)["ssid"] or _creds_for(u, False)["ssid"]):
-                await safe_edit(q,
-                    "🎯 حالت اصلی (Sniper + AI)\n❌ فریم auth ثبت نشده است.\n"
-                    "از «➕ اضافه کردن اکانت (SSID)» اول فریم دمو را بفرست، بعد دکمه شروع را بزن.",
-                    reply_markup=main_menu(u))
-                return
-            storage.update_user(chat_id, sniper_enabled=1, ai_auto_analyze=1, auto_trade=0)
-            sniper_tasks[chat_id] = asyncio.create_task(sniper_loop(chat_id, ctx.application))
-            _has_ai = bool(aiclient.provider_order(storage.get_user(chat_id)))
+            # انتخاب روش ترید: با ستاپ یا با هوش مصنوعی (هر دو فقط Paper)
+            _mode_kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🎯 ترید با ستاپ‌های Silent Sniper", callback_data="mode_setup")],
+                [InlineKeyboardButton("🤖 ترید با هوش مصنوعی", callback_data="mode_ai")],
+                [InlineKeyboardButton("🏠 انصراف", callback_data="back")],
+            ])
+            _cur_mode = "هوش مصنوعی 🤖" if (u.get("trade_mode") or "setup") == "ai" else "ستاپ‌های Sniper 🎯"
             await safe_edit(q,
-                "🎯 ترید خودکار اصلی شروع شد: Silent Sniper + 🤖 هوش مصنوعی (Paper آزمایشی)\n" +
-                ("✅ AI فعال است؛ نظر AI در تصمیم ورود و پیام سیگنال لحاظ می‌شود." if _has_ai else
-                 "⚠️ کلید AI ثبت نشده است؛ فعلاً فقط اسنایپر تحلیل می‌کند. از پنل «🤖 هوش مصنوعی» کلید Google/OpenRouter را ثبت و تست کن.") +
-                "\nبرای توقف، همین دکمه را دوباره بزن.",
-                reply_markup=main_menu(storage.get_user(chat_id)))
+                "▶️ شروع ترید خودکار\n━━━━━━━━━━━━━━━━\n"
+                "با کدام روش ترید کنم؟\n"
+                f"روش فعلی ذخیره‌شده: {_cur_mode}\n\n"
+                "🎯 ستاپ: قوانین Silent Sniper (دو ستاپ) سیگنال می‌دهد و نظر AI هم در تصمیم ورود لحاظ می‌شود.\n"
+                "🤖 هوش مصنوعی: خودِ AI بازار را تحلیل می‌کند، جهت ترید را مشخص می‌کند و سیگنال می‌فرستد.\n\n"
+                "در هر دو روش زمان ورود و انقضای ۶۰ ثانیه‌ای خودکار تعیین و در پیام سیگنال (ساعت تهران) نوشته می‌شود.",
+                reply_markup=_mode_kb)
         else:
             if not u["is_demo"]:
                 await safe_edit(q, 
@@ -1222,6 +1415,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             _sniper_quiet_stop.add(chat_id)
             if chat_id in sniper_tasks:
                 sniper_tasks[chat_id].cancel()
+            if chat_id in ai_tasks:
+                ai_tasks[chat_id].cancel()
             await safe_edit(q, _sniper_panel_text(chat_id, storage.get_user(chat_id)) + "\n⏸ تحلیل متوقف شد.",
                             reply_markup=_sniper_keyboard(storage.get_user(chat_id)))
 
@@ -1230,6 +1425,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             _sniper_quiet_stop.add(chat_id)
             if chat_id in sniper_tasks:
                 sniper_tasks[chat_id].cancel()
+            if chat_id in ai_tasks:
+                ai_tasks[chat_id].cancel()
             op = storage.get_open_paper_trade(chat_id)
             if op:
                 storage.close_paper_trade(int(op["id"]), "cancelled", 0.0,
@@ -1528,6 +1725,13 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await safe_edit(q, _ai_status_text(storage.get_user(chat_id), chat_id),
                             reply_markup=_ai_keyboard(storage.get_user(chat_id)))
 
+        elif d == "ai_minconf":
+            _cur = int(u.get("ai_min_conf", 70) or 70)
+            _nxt = {70: 80, 80: 60, 60: 70}.get(_cur, 70)
+            storage.update_user(chat_id, ai_min_conf=_nxt)
+            await safe_edit(q, _ai_status_text(storage.get_user(chat_id), chat_id),
+                            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+
         elif d == "ai_gate":
             storage.update_user(chat_id, ai_gate=0 if int(u.get("ai_gate", 1) or 0) else 1)
             await safe_edit(q, _ai_status_text(storage.get_user(chat_id), chat_id),
@@ -1608,6 +1812,47 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                     "\n\nاین تحلیل فقط نظر AI روی داده واقعی موتور است و جایگزین هیچ تضمینی نیست.",
                                     reply_markup=_ai_keyboard(storage.get_user(chat_id)))
 
+
+    elif d in ("mode_setup", "mode_ai"):
+        if d == "mode_setup":
+            if not (_creds_for(u, True)["ssid"] or _creds_for(u, False)["ssid"]):
+                await safe_edit(q,
+                    "🎯 ترید با ستاپ\n❌ فریم auth ثبت نشده است.\n"
+                    "از «➕ اضافه کردن اکانت (SSID)» اول فریم دمو را بفرست، بعد دوباره شروع را بزن.",
+                    reply_markup=main_menu(u))
+                return
+            storage.update_user(chat_id, trade_mode="setup", sniper_enabled=1, ai_auto_analyze=1, auto_trade=0)
+            sniper_tasks[chat_id] = asyncio.create_task(sniper_loop(chat_id, ctx.application))
+            _has_ai = bool(aiclient.provider_order(storage.get_user(chat_id)))
+            await safe_edit(q,
+                "🎯 ترید با ستاپ‌های Silent Sniper شروع شد (Paper آزمایشی)\n" +
+                ("✅ AI Gate فعال است؛ نظر AI در تصمیم ورود لحاظ می‌شود." if _has_ai else
+                 "⚠️ کلید AI ثبت نشده؛ فعلاً فقط ستاپ‌ها تحلیل می‌کنند. از پنل «🤖 هوش مصنوعی» کلید را ثبت کن.") +
+                "\nبرای توقف، دکمه اصلی شروع ترید را دوباره بزن.",
+                reply_markup=main_menu(storage.get_user(chat_id)))
+        else:
+            if not aiclient.provider_order(u):
+                await safe_edit(q,
+                    "🤖 ترید با هوش مصنوعی\n❌ هیچ کلید AI ثبت نشده است.\n"
+                    "اول از پنل هوش مصنوعی کلید Google AI Studio یا OpenRouter را ثبت و تست کن.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🤖 پنل هوش مصنوعی", callback_data="ai_panel"),
+                         InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")]]))
+                return
+            if not (_creds_for(u, True)["ssid"] or _creds_for(u, False)["ssid"]):
+                await safe_edit(q,
+                    "🤖 ترید با هوش مصنوعی\n❌ فریم auth (برای داده بازار) ثبت نشده است.\n"
+                    "از «➕ اضافه کردن اکانت (SSID)» اول فریم دمو را بفرست.",
+                    reply_markup=main_menu(u))
+                return
+            storage.update_user(chat_id, trade_mode="ai", sniper_enabled=1, ai_auto_analyze=1, auto_trade=0)
+            ai_tasks[chat_id] = asyncio.create_task(ai_trade_loop(chat_id, ctx.application))
+            await safe_edit(q,
+                "🤖 ترید با هوش مصنوعی شروع شد (Paper آزمایشی)\n"
+                f"حداقل اعتماد AI برای باز کردن ترید: {int(storage.get_user(chat_id).get('ai_min_conf', 70) or 70)}٪\n"
+                "AI خودش جهت ترید و زمان آن (ورود بعدی + انقضای ۶۰ ثانیه) را مشخص می‌کند و سیگنال را همین‌جا می‌فرستد.\n"
+                "برای توقف، دکمه اصلی شروع ترید را دوباره بزن.",
+                reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d == "back":
         await safe_edit(q, "منو:", reply_markup=main_menu(u))
