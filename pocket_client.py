@@ -109,11 +109,68 @@ class PocketClient:
             log.exception("place_order failed: %s", e)
             return {"ok": False, "error": str(e)}
 
+    @staticmethod
+    def _fmt_balance(v) -> str:
+        """قالب‌بندی بالانس بدون توجه به ساختار کتابخانه."""
+        if v is None:
+            raise ValueError("balance is None")
+        if isinstance(v, dict):
+            if "balance" in v:
+                return f"{v['balance']} {v.get('currency', '')}".strip()
+            if v:
+                k, val = next(iter(v.items()))
+                return f"{val} {k}".strip()
+            raise ValueError("empty dict")
+        for attr in ("balance", "amount", "value"):
+            if hasattr(v, attr):
+                cur = getattr(v, "currency", "")
+                return f"{getattr(v, attr)} {cur}".strip()
+        return str(v)
+
+    def _balance_attrs(self) -> list[str]:
+        try:
+            return [a for a in dir(self._client) if "bal" in a.lower()]
+        except Exception:
+            return []
+
     async def get_balance(self) -> str:
+        """بالانس را با هر ساختاری که نسخه‌ی نصب‌شده کتابخانه دارد برمی‌گرداند."""
         if self.simulation or not self._client:
             return "شبیه‌سازی (بدون SSID)"
-        try:
-            b = await self._client.get_balance()
-            return f"{b.balance} {b.currency}"
-        except Exception as e:
-            return f"خطا: {e}"
+        c = self._client
+
+        # ۱) اگر متد get_balance وجود دارد
+        fn = getattr(c, "get_balance", None)
+        if callable(fn):
+            try:
+                b = fn()
+                if asyncio.iscoroutine(b):
+                    b = await b
+                return self._fmt_balance(b)
+            except Exception as e:
+                log.warning("get_balance() ناموفق: %s", e)
+
+        # ۲) صفت‌های مستقیم بالانس
+        for attr in ("balance", "_balance", "account_balance", "balances"):
+            v = getattr(c, attr, None)
+            if v is None or (isinstance(v, dict) and not v):
+                continue
+            try:
+                return self._fmt_balance(v)
+            except Exception:
+                continue
+
+        # ۳) کمی صبر تا رویداد updateBalance برسد
+        for _ in range(10):
+            await asyncio.sleep(0.5)
+            v = getattr(c, "balance", None) or getattr(c, "_balance", None)
+            if v:
+                try:
+                    return self._fmt_balance(v)
+                except Exception:
+                    continue
+
+        attrs = self._balance_attrs()
+        log.warning("بالانس پیدا نشد. صفت‌های مرتبط: %s", attrs)
+        return ("نامشخص (کتابخانه متد بالانس ندارد)\n"
+                f"صفت‌های موجود: {attrs or 'هیچ'}")
