@@ -31,15 +31,16 @@ async def main():
     print("demo :", balances.get("demo"))
     print("real :", balances.get("real"))
 
-    print("\n--- تست کندل واقعی (حالت دمو، بدون ترید) ---")
-    client = PocketClient(row["ssid"], row["uid"], True, assets=DEFAULT_ASSETS)
+    print("\n--- اسکن خودکار همه ارزها (حالت دمو، بدون ترید) ---")
+    client = PocketClient(row["ssid"], row["uid"], True, assets=None)
     ok = await client.connect()
     print("connect:", ok, "| simulation:", client.simulation, "| ready:", client._ready())
-    if ok and not client.simulation:
-        for asset in DEFAULT_ASSETS:
-            candles = await client.get_candles(asset, 60, 60)
-            sig = analyze(candles) if candles else {"signal": None, "confidence": 0}
-            print(f"{asset}: {len(candles)} کندل واقعی | سیگنال={sig.get('signal')} اطمینان={sig.get('confidence')}%")
+    if ok:
+        results = await client.scan_assets(timeframe=60, count=60, min_confidence=62)
+        print(f"ارز بررسی‌شده: {len(results)}")
+        for r in results[:10]:
+            print(f"{r['asset']}: سیگنال={r.get('signal')} اطمینان={r.get('confidence')}% "
+                  f"payout={r.get('payout') or '-'}% کندل={r.get('candles')}")
     await client.disconnect()
     print("\n✅ تست تمام شد — هیچ تریدی ثبت نشد.")
 

@@ -144,7 +144,10 @@ class PocketClient:
             await asyncio.sleep(1)  # فرصت برای اشتراک ارزها/history اولیه
             return True
         except Exception as e:
-            log.exception("Pocket Option connect/authorize failed: %s", e)
+            if "authorization_timeout" in str(e):
+                log.warning("Pocket Option authorization timeout — SSID احتمالاً اشتباه/منقضی است (طول SSID=%s)", len(self.ssid))
+            else:
+                log.exception("Pocket Option connect/authorize failed: %s", e)
             self.connected = False
             self._authorized = False
             return False

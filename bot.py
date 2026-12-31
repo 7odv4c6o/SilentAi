@@ -274,7 +274,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "SSID و UID را از مرورگر بردار (راهنما در README):\n"
             "1) در مرورگر وارد pocketoption.com شو و اکانت دمو را انتخاب کن\n"
             "2) F12 -> Application -> Cookies -> pocketoption.com -> مقدار ssid\n"
-            "3) UID را از پیام auth در تب Network (WS) بردار\n\n"
+            "3) UID را از پیام auth در تب Network (WS) بردار\n"
+            "مقدار sessionToken را کامل کپی کن (معمولاً ۳۲ کاراکتر)؛ SSID کوتاه یعنی اشتباه برداشتی.\n\n"
             "حالا SSID را بفرست (یا /cancel):")
 
     elif d == "settings":
@@ -324,7 +325,14 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if step == "ssid":
-        ctx.user_data["ssid"] = text
+        ssid_val = text.strip().strip('"').strip("'")
+        if len(ssid_val) < 24:
+            await update.message.reply_text(
+                f"⚠️ این SSID فقط {len(ssid_val)} کاراکتر است و احتمالاً اشتباه برداشته شده!\n"
+                "مقدار کامل sessionToken را از پیام 42[\"auth\",{...}] در Network -> WS کپی کن "
+                "(معمولاً ۳۲ کاراکتر) و دوباره بفرست. برای انصراف: /cancel")
+            return
+        ctx.user_data["ssid"] = ssid_val
         ctx.user_data["step"] = "uid"
         await update.message.reply_text("حالا UID عددی حسابت را بفرست (از پیام auth در Network -> WS):")
         return
