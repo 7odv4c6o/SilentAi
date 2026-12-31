@@ -869,6 +869,8 @@ def _ai_keyboard(u: dict) -> InlineKeyboardMarkup:
          InlineKeyboardButton(f"{'✅ ' if pref == 'openrouter' else ''}OpenRouter", callback_data="ai_prov_or")],
         [InlineKeyboardButton(f"مدل Gemini: {models['google']} ↻", callback_data="ai_model_google"),
          InlineKeyboardButton(f"مدل OpenRouter: {models['openrouter']} ↻", callback_data="ai_model_or")],
+        [InlineKeyboardButton("✏️ اسم مدل Gemini را خودم می‌نویسم", callback_data="ai_setmodel_google"),
+         InlineKeyboardButton("✏️ اسم مدل OpenRouter را خودم می‌نویسم", callback_data="ai_setmodel_or")],
         [InlineKeyboardButton("🧠 تحلیل سیگنال فعلی با AI", callback_data="ai_analyze")],
         [InlineKeyboardButton(f"تحلیل خودکار AI روی سیگنال‌ها: {'✅ روشن' if auto_on else '❌ خاموش'}",
                               callback_data="ai_auto")],
@@ -1444,6 +1446,23 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await safe_edit(q, _ai_status_text(storage.get_user(chat_id), chat_id),
                             reply_markup=_ai_keyboard(storage.get_user(chat_id)))
 
+        elif d in ("ai_setmodel_google", "ai_setmodel_or"):
+            prov = "google" if d.endswith("google") else "openrouter"
+            ctx.user_data["step"] = f"ai_model_{prov}"
+            models_now = aiclient.models_for(u)
+            if prov == "google":
+                txt = ("✏️ اسم دقیق مدل Gemini را در یک پیام بفرست:\n"
+                       "مثلاً: gemini-2.0-flash ‏| gemini-2.5-flash ‏| gemini-2.5-pro\n"
+                       f"مدل فعلی: {models_now['google']}\n"
+                       "فقط نام مدل را بفرست. برای انصراف: /cancel")
+            else:
+                txt = ("✏️ اسم دقیق مدل OpenRouter را در یک پیام بفرست:\n"
+                       "مثلاً: openai/gpt-4o-mini ‏| google/gemini-2.0-flash-001 ‏| anthropic/claude-3.5-sonnet ‏| deepseek/deepseek-chat\n"
+                       f"مدل فعلی: {models_now['openrouter']}\n"
+                       "اسلاگ دقیق را از openrouter.ai/models بردار (مدل‌های رایگان معمولاً پسوند :free دارند).\n"
+                       "فقط نام مدل را بفرست. برای انصراف: /cancel")
+            await safe_edit(q, txt, reply_markup=_ai_keyboard(u))
+
         elif d in ("ai_model_google", "ai_model_or"):
             uu = storage.get_user(chat_id)
             if d == "ai_model_google":
@@ -1567,6 +1586,25 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             tasks[chat_id] = asyncio.create_task(trade_loop(chat_id, ctx.application))
             await update.message.reply_text("🔴 ترید خودکار واقعی شروع شد. مراقب سرمایه‌ات باش!",
                                             reply_markup=main_menu(storage.get_user(chat_id)))
+        return
+
+    if step in ("ai_model_google", "ai_model_openrouter"):
+        prov = "google" if step == "ai_model_google" else "openrouter"
+        parts = text.split()
+        model = parts[0] if parts else ""
+        _pat = r"^[A-Za-z0-9][A-Za-z0-9._\-]{2,119}$" if prov == "google" else r"^[A-Za-z0-9][A-Za-z0-9._\-/:]{2,119}$"
+        if not re.match(_pat, model):
+            await update.message.reply_text(
+                "⚠️ این شبیه اسم مدل معتبر نیست. فقط نام دقیق مدل را در یک پیام بفرست (بدون فاصله و متن اضافه).\n"
+                + ("مثلاً: gemini-2.0-flash" if prov == "google" else "مثلاً: openai/gpt-4o-mini یا google/gemini-2.0-flash-001")
+                + "\nبرای انصراف: /cancel")
+            return
+        storage.update_user(chat_id, **{f"ai_model_{prov}": model})
+        ctx.user_data["step"] = None
+        await update.message.reply_text(
+            f"✅ مدل {'Gemini' if prov == 'google' else 'OpenRouter'} ذخیره شد: {model}\n"
+            "حالا «📡 تست اتصال» همان سرویس را بزن تا مطمئن شوی این مدل با کلید تو در دسترس است.",
+            reply_markup=_ai_keyboard(storage.get_user(chat_id)))
         return
 
     if step in ("ai_google", "ai_openrouter"):
