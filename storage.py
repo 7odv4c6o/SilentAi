@@ -42,7 +42,11 @@ def init_db():
                 real_dialect TEXT DEFAULT 'session',
                 real_lang TEXT DEFAULT 'en',
                 real_url TEXT DEFAULT '',
-                real_region TEXT DEFAULT ''
+                real_region TEXT DEFAULT '',
+                sniper_enabled INTEGER DEFAULT 0,
+                sniper_setup1 INTEGER DEFAULT 1,
+                sniper_setup2 INTEGER DEFAULT 1,
+                paper_initial_balance REAL DEFAULT 1000.0
             )""")
         # مهاجرت دیتابیس‌های قدیمی: ستون‌های جدید را اضافه کن
         cols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
@@ -58,13 +62,60 @@ def init_db():
                           ("real_dialect", "TEXT DEFAULT 'session'"),
                           ("real_lang", "TEXT DEFAULT 'en'"),
                           ("real_url", "TEXT DEFAULT ''"),
-                          ("real_region", "TEXT DEFAULT ''")):
+                          ("real_region", "TEXT DEFAULT ''"),
+                          ("sniper_enabled", "INTEGER DEFAULT 0"),
+                          ("sniper_setup1", "INTEGER DEFAULT 1"),
+                          ("sniper_setup2", "INTEGER DEFAULT 1"),
+                          ("paper_initial_balance", "REAL DEFAULT 1000.0")):
             if name not in cols:
                 c.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
         # کپی توکن قدیمی (که دمو بود) به اسلات دمو
         c.execute("""UPDATE users SET demo_ssid=ssid, demo_dialect=auth_dialect,
                      demo_lang=auth_lang, demo_url=auth_url
                      WHERE (demo_ssid IS NULL OR demo_ssid='') AND ssid != ''""")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS paper_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                asset TEXT,
+                direction TEXT,
+                setup TEXT,
+                score INTEGER DEFAULT 0,
+                amount REAL DEFAULT 0,
+                payout REAL DEFAULT 0,
+                entry_price REAL DEFAULT 0,
+                exit_price REAL DEFAULT 0,
+                entry_time REAL,
+                expiry_time REAL,
+                close_time REAL,
+                result TEXT DEFAULT 'open',
+                profit REAL DEFAULT 0,
+                market_type TEXT DEFAULT '',
+                signal_key TEXT DEFAULT '',
+                message_id INTEGER DEFAULT 0,
+                reasons TEXT DEFAULT ''
+            )""")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_signal ON paper_trades(chat_id, signal_key) WHERE signal_key != ''")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS sniper_state (
+                chat_id INTEGER PRIMARY KEY,
+                state_date TEXT DEFAULT '',
+                day_start_balance REAL DEFAULT 0,
+                stopped_reason TEXT DEFAULT '',
+                last_trade_ts REAL DEFAULT 0
+            )""")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS sniper_rejections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER, asset TEXT, setup TEXT, direction TEXT,
+                score INTEGER DEFAULT 0, payout REAL DEFAULT 0,
+                reasons TEXT DEFAULT '', created_at REAL
+            )""")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS sniper_backtests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER, created_at REAL, report_json TEXT DEFAULT ''
+            )""")
         c.execute("""
             CREATE TABLE IF NOT EXISTS trades (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,7 +147,9 @@ def get_user(chat_id: int) -> dict:
                        ("demo_ssid", ""), ("demo_dialect", "session"),
                        ("demo_lang", "en"), ("demo_url", ""),
                        ("real_ssid", ""), ("real_dialect", "session"),
-                       ("real_lang", "en"), ("real_url", ""), ("real_region", "")):
+                       ("real_lang", "en"), ("real_url", ""), ("real_region", ""),
+                       ("sniper_enabled", 0), ("sniper_setup1", 1),
+                       ("sniper_setup2", 1), ("paper_initial_balance", 1000.0)):
             if u.get(_k) is None:
                 u[_k] = _d
         u["assets_list"] = [a for a in (u["assets"] or "").split(",") if a]
@@ -108,7 +161,8 @@ def update_user(chat_id: int, **fields):
                "auto_trade", "daily_loss_limit", "min_confidence",
                "auth_dialect", "auth_lang", "auth_url", "min_payout",
                "demo_ssid", "demo_dialect", "demo_lang", "demo_url",
-               "real_ssid", "real_dialect", "real_lang", "real_url", "real_region"}
+               "real_ssid", "real_dialect", "real_lang", "real_url", "real_region",
+               "sniper_enabled", "sniper_setup1", "sniper_setup2", "paper_initial_balance"}
     fields = {k: v for k, v in fields.items() if k in allowed}
     if not fields:
         return
@@ -193,3 +247,147 @@ def today_profit(chat_id: int) -> float:
             "SELECT COALESCE(SUM(profit),0) s FROM trades WHERE chat_id=? AND closed_at>? AND result IN ('win','loss')",
             (chat_id, start)).fetchone()
     return float(row["s"])
+
+
+# ---------- Silent Sniper V1: معاملات آزمایشی (Paper) ----------
+def _paper_closed_profit(chat_id: int) -> float:
+    with _lock, _conn() as c:
+        row = c.execute(
+            "SELECT COALESCE(SUM(profit),0) s FROM paper_trades WHERE chat_id=? AND result IN ('win','loss','draw')",
+            (chat_id,)).fetchone()
+    return float(row["s"] or 0)
+
+
+def paper_balance(chat_id: int) -> float:
+    u = get_user(chat_id)
+    return round(float(u.get("paper_initial_balance", 1000.0) or 0) + _paper_closed_profit(chat_id), 8)
+
+
+def set_paper_balance_target(chat_id: int, target: float) -> float:
+    """موجودی فعلی را روی target تنظیم می‌کند (موجودی اولیه = هدف - سود بسته‌شده)."""
+    target = max(0.0, float(target))
+    with _lock, _conn() as c:
+        c.execute("INSERT OR IGNORE INTO users (chat_id, assets) VALUES (?, ?)",
+                  (chat_id, ",".join(DEFAULT_ASSETS)))
+    update_user(chat_id, paper_initial_balance=round(target - _paper_closed_profit(chat_id), 8))
+    return paper_balance(chat_id)
+
+
+def adjust_paper_balance(chat_id: int, delta: float) -> float:
+    u = get_user(chat_id)
+    cur = float(u.get("paper_initial_balance", 1000.0) or 0)
+    update_user(chat_id, paper_initial_balance=max(0.0, round(cur + float(delta), 8)))
+    return paper_balance(chat_id)
+
+
+def sniper_state_today(chat_id: int, date_str: str, current_balance: float) -> dict:
+    with _lock, _conn() as c:
+        row = c.execute("SELECT * FROM sniper_state WHERE chat_id=?", (chat_id,)).fetchone()
+        if row is None:
+            c.execute("INSERT INTO sniper_state (chat_id, state_date, day_start_balance) VALUES (?,?,?)",
+                      (chat_id, date_str, float(current_balance)))
+            c.commit()
+            row = c.execute("SELECT * FROM sniper_state WHERE chat_id=?", (chat_id,)).fetchone()
+        elif row["state_date"] != date_str:
+            c.execute("UPDATE sniper_state SET state_date=?, day_start_balance=?, stopped_reason='', last_trade_ts=0 WHERE chat_id=?",
+                      (date_str, float(current_balance), chat_id))
+            c.commit()
+            row = c.execute("SELECT * FROM sniper_state WHERE chat_id=?", (chat_id,)).fetchone()
+        return dict(row)
+
+
+def sniper_touch_trade(chat_id: int, ts: float):
+    with _lock, _conn() as c:
+        c.execute("UPDATE sniper_state SET last_trade_ts=? WHERE chat_id=?", (float(ts), chat_id))
+        c.commit()
+
+
+def add_paper_trade(chat_id, asset, direction, setup, score, amount, payout,
+                    entry_price, entry_time, expiry_time, market_type, signal_key, reasons) -> int | None:
+    """برگرداندن id؛ اگر سیگنال تکراری یا معامله باز باشد None."""
+    with _lock, _conn() as c:
+        if signal_key:
+            dup = c.execute("SELECT id FROM paper_trades WHERE chat_id=? AND signal_key=?",
+                            (chat_id, signal_key)).fetchone()
+            if dup:
+                return None
+        op = c.execute("SELECT id FROM paper_trades WHERE chat_id=? AND result='open'",
+                       (chat_id,)).fetchone()
+        if op:
+            return None
+        cur = c.execute(
+            """INSERT INTO paper_trades (chat_id, asset, direction, setup, score, amount, payout,
+               entry_price, entry_time, expiry_time, result, market_type, signal_key, reasons)
+               VALUES (?,?,?,?,?,?,?,?,?,?,'open',?,?,?)""",
+            (chat_id, asset, direction, setup, int(score), float(amount), float(payout or 0),
+             float(entry_price), float(entry_time), float(expiry_time), market_type or "",
+             signal_key or "", "\n".join(reasons or [])))
+        c.commit()
+        return cur.lastrowid
+
+
+def get_open_paper_trade(chat_id: int) -> dict | None:
+    with _lock, _conn() as c:
+        row = c.execute(
+            "SELECT * FROM paper_trades WHERE chat_id=? AND result='open' ORDER BY id DESC LIMIT 1",
+            (chat_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def close_paper_trade(trade_id: int, result: str, profit: float, exit_price: float, close_ts: float):
+    with _lock, _conn() as c:
+        c.execute("UPDATE paper_trades SET result=?, profit=?, exit_price=?, close_time=? WHERE id=?",
+                  (result, float(profit), float(exit_price), float(close_ts), trade_id))
+        c.commit()
+
+
+def set_paper_message(trade_id: int, message_id: int):
+    with _lock, _conn() as c:
+        c.execute("UPDATE paper_trades SET message_id=? WHERE id=?", (int(message_id), trade_id))
+        c.commit()
+
+
+def paper_trades(chat_id: int, limit: int = 50) -> list[dict]:
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM paper_trades WHERE chat_id=? ORDER BY id DESC LIMIT ?",
+            (chat_id, int(limit))).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_sniper_rejection(chat_id, asset, setup, direction, score, payout, reasons):
+    with _lock, _conn() as c:
+        c.execute("INSERT INTO sniper_rejections (chat_id, asset, setup, direction, score, payout, reasons, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                  (chat_id, asset, setup or "", direction or "", int(score or 0), float(payout or 0),
+                   "\n".join(reasons or []), time.time()))
+        c.commit()
+
+
+def last_sniper_rejection(chat_id: int) -> dict | None:
+    with _lock, _conn() as c:
+        row = c.execute("SELECT * FROM sniper_rejections WHERE chat_id=? ORDER BY id DESC LIMIT 1",
+                        (chat_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def save_backtest_report(chat_id: int, report: dict):
+    import json as _json
+    with _lock, _conn() as c:
+        c.execute("INSERT INTO sniper_backtests (chat_id, created_at, report_json) VALUES (?,?,?)",
+                  (chat_id, time.time(), _json.dumps(report, ensure_ascii=False)))
+        c.commit()
+
+
+def last_backtest_report(chat_id: int) -> dict | None:
+    import json as _json
+    with _lock, _conn() as c:
+        row = c.execute("SELECT * FROM sniper_backtests WHERE chat_id=? ORDER BY id DESC LIMIT 1",
+                        (chat_id,)).fetchone()
+    if not row:
+        return None
+    try:
+        rep = _json.loads(row["report_json"] or "{}")
+    except Exception:
+        return None
+    rep["_saved_at"] = row["created_at"]
+    return rep

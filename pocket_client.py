@@ -196,6 +196,7 @@ class PocketClient:
         self._history_requested: set[tuple[str, int]] = set()
         self._subscribed: set[tuple[str, int]] = set()
         self._catalog_cache: list[dict] = []
+        self._catalog_time: float = 0
         self._disconnected = False
         self._ping_task = None
 
@@ -517,24 +518,32 @@ class PocketClient:
         raw = await storage.get_candles(asset_enum, int(timeframe), count=None)
         out = []
         for c in raw or []:
+            _ts = getattr(c, "timestamp", None)
+            try:
+                _t = int(_ts.timestamp()) if _ts is not None else None
+            except Exception:
+                _t = None
             out.append({
                 "open": float(c.open),
                 "high": float(c.high),
                 "low": float(c.low),
                 "close": float(c.close),
+                "time": _t,
             })
         return out[-int(count):] if count else out
 
-    async def _request_history(self, asset_enum, timeframe: int) -> None:
+    async def _request_history(self, asset_enum, timeframe: int, count: int = 60) -> None:
         from pocket_option.models import LoadHistoryPeriodRequest
 
         now = int(time.time())
         anchor = (now // int(timeframe)) * int(timeframe)
+        # offset در سرور = تعداد کندل/پنجره درخواستی؛ بزرگ‌تر یعنی تاریخچه بیشتر (با سقف امن)
+        offset = min(45000, max(9000, int(count) * 20))
         req = LoadHistoryPeriodRequest(
             asset=asset_enum,
             index=int(time.time() * 100),
             time=float(anchor),
-            offset=45000,
+            offset=offset,
             period=int(timeframe),
         )
         await self._client.emit.load_history_period(req)
@@ -555,7 +564,7 @@ class PocketClient:
 
     async def get_asset_catalog(self, timeout: float = 6) -> list[dict]:
         """کاتالوگ ارزها از صرافی: نام، payout، فعال بودن (از client.assets)."""
-        if self._catalog_cache:
+        if self._catalog_cache and time.time() - self._catalog_time < 1800:
             return list(self._catalog_cache)
         if self.simulation or not self._client or not self._ready():
             return []
@@ -582,6 +591,7 @@ class PocketClient:
                         continue
                 if out:
                     self._catalog_cache = out
+                    self._catalog_time = time.time()
                 return out
             if time.time() >= deadline:
                 return []
@@ -636,7 +646,8 @@ class PocketClient:
         results.sort(key=lambda r: (r.get("confidence", 0), r.get("payout", 0)), reverse=True)
         return results
 
-    async def get_candles(self, asset: str, timeframe: int = 60, count: int = 60) -> list[dict]:
+    async def get_candles(self, asset: str, timeframe: int = 60, count: int = 60,
+                          min_count: int | None = None, wait_seconds: float = 8) -> list[dict]:
         if self.simulation:
             await asyncio.sleep(0.05)
             return simulate_candles(asset, count=count)
@@ -653,18 +664,19 @@ class PocketClient:
             await self._ensure_subscribed(asset_enum, timeframe)
             candles = await self._read_candles(asset_enum, timeframe, count)
             key = (str(asset_enum), int(timeframe))
-            if len(candles) < int(count) and key not in self._history_requested:
+            need = int(min_count) if min_count is not None else int(count)
+            if len(candles) < need and key not in self._history_requested:
                 self._history_requested.add(key)
                 try:
-                    await self._request_history(asset_enum, timeframe)
+                    await self._request_history(asset_enum, timeframe, count)
                 except Exception as e:
                     log.warning("load_history_period برای %s ناموفق: %s", asset, e)
                 # تا آمدن پاسخ صبر می‌کنیم
-                deadline = time.time() + 8
+                deadline = time.time() + max(0.5, float(wait_seconds))
                 while time.time() < deadline:
                     await asyncio.sleep(0.25)
                     candles = await self._read_candles(asset_enum, timeframe, count)
-                    if len(candles) >= int(count):
+                    if len(candles) >= need:
                         break
             return candles
         except Exception as e:
