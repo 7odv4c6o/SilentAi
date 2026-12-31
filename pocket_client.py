@@ -98,6 +98,7 @@ def parse_auth_frame(text: str) -> dict:
             out["lang"] = str(payload["lang"])
         if payload.get("currentUrl"):
             out["current_url"] = str(payload["currentUrl"])
+            out["is_demo_hint"] = "demo" in out["current_url"].lower()
         if payload.get("isDemo") is not None:
             try:
                 out["is_demo_hint"] = bool(int(payload["isDemo"]))
@@ -144,6 +145,7 @@ def parse_auth_frame(text: str) -> dict:
     m = re.search(r'["\']?currentUrl["\']?\s*[:=]\s*["\']([^"\']+)["\']', raw)
     if m:
         out["current_url"] = m.group(1)
+        out["is_demo_hint"] = "demo" in out["current_url"].lower()
     m = re.search(r'["\']?isDemo["\']?\s*[:=]\s*(\d)', raw)
     if m:
         out["is_demo_hint"] = m.group(1) == "1"
@@ -167,7 +169,8 @@ def parse_auth_frame(text: str) -> dict:
 
 class PocketClient:
     def __init__(self, ssid: str = "", uid: int = 0, is_demo: bool = True, assets=None,
-                 dialect: str = "session", lang: str = "en", auth_url: str = ""):
+                 dialect: str = "session", lang: str = "en", auth_url: str = "",
+                 region_url: str = ""):
         self.ssid = ssid or ""
         d = str(dialect or "session").lower()
         # دو سبک auth: 'token' = فریم فعلی p.finance با sessionToken (پاسخ auth/success)
@@ -175,6 +178,8 @@ class PocketClient:
         self.dialect = "token" if d in ("token", "sessiontoken", "session_token", "pf", "p.finance") else "session"
         self.lang = (lang or "en") if isinstance(lang, str) else "en"
         self.auth_url = auth_url or ""
+        self.region_url = region_url or ""  # سرور واقعیِ شناخته‌شده (کش)؛ خالی = پروب خودکار
+        self.connected_region = ""
         try:
             self.uid = int(uid or 0)
         except Exception:
@@ -249,12 +254,7 @@ class PocketClient:
         except Exception:
             pass
 
-    async def connect(self, timeout: float = 15) -> bool:
-        if self.simulation:
-            self.connected = True
-            self._authorized = True
-            log.info("Simulation mode (no SSID) — no real trades will be placed")
-            return True
+    async def _connect_once(self, region, timeout: float = 15, quiet: bool = False) -> bool:
         self._disconnected = False
         self._authorized = False
         try:
@@ -344,7 +344,6 @@ class PocketClient:
                     sub_period=60,
                 )
 
-            region = Regions.DEMO if self.is_demo else getattr(Regions, "REAL", Regions.EUROPA)
             await client.connect(region, wait_timeout=timeout)
 
             # صبر برای تأیید؛ اگر سرور وسط کار بست، سریع fail می‌شویم
@@ -373,21 +372,64 @@ class PocketClient:
                     except Exception:
                         pass
                 self._ping_task = asyncio.create_task(self._ping_loop())
+            self.connected_region = str(region)
             log.info("Connected + authorized to Pocket Option (demo=%s, region=%s, dialect=%s)",
                      self.is_demo, region, self.dialect)
             await asyncio.sleep(1)  # فرصت برای اشتراک ارزها/history اولیه
             return True
         except Exception as e:
-            if "authorization_timeout" in str(e) or isinstance(e, TimeoutError):
+            if quiet:
+                log.debug("probe region=%s failed: %s", region, e)
+            elif "authorization_timeout" in str(e) or isinstance(e, TimeoutError):
                 log.warning(
                     "Pocket Option authorization timeout — توکن کهنه/ردشده است "
                     "(dialect=%s, طول=%s, سرور قطع کرد=%s)",
                     self.dialect, len(self.ssid), self._disconnected)
             else:
                 log.exception("Pocket Option connect/authorize failed: %s", e)
+            try:
+                if self._client:
+                    await self._client.disconnect()
+            except Exception:
+                pass
+            self._client = None
             self.connected = False
             self._authorized = False
             return False
+
+    async def connect(self, timeout: float = 15) -> bool:
+        """اتصال با پروب سرور: دمو روی DEMO (بعد DEMO_2)، واقعی روی منطقه کش‌شده و
+        بعد بقیه مناطق. timeout بودجه کل تلاش‌هاست."""
+        if self.simulation:
+            self.connected = True
+            self._authorized = True
+            log.info("Simulation mode (no SSID) — no real trades will be placed")
+            return True
+        from pocket_option.constants import Regions
+
+        if self.is_demo:
+            candidates = [Regions.DEMO, Regions.DEMO_2]
+        else:
+            candidates = []
+            if self.region_url:
+                candidates.append(self.region_url)
+            for r in (Regions.EUROPA, Regions.FRANCE_1, Regions.ASIA, Regions.SEYCHELLES,
+                      Regions.UNITED_STATES_NORTH, Regions.UNITED_STATES_SOUTH):
+                if str(r) not in [str(c) for c in candidates]:
+                    candidates.append(r)
+        deadline = time.time() + timeout
+        for idx, region in enumerate(candidates):
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            attempt_timeout = timeout if len(candidates) == 1 else max(3.0, min(6.0, remaining))
+            if await self._connect_once(region, attempt_timeout, quiet=idx < len(candidates) - 1):
+                return True
+        log.warning("Pocket Option: هیچ سروری احراز هویت را قبول نکرد (demo=%s, dialect=%s, طول توکن=%s)",
+                    self.is_demo, self.dialect, len(self.ssid))
+        self.connected = False
+        self._authorized = False
+        return False
 
     async def disconnect(self):
         if self._ping_task:
@@ -430,20 +472,40 @@ class PocketClient:
         return "نامشخص (رویداد بالانس نیامد — SSID منقضی است یا این سشن روی این سرور مجاز نیست)"
 
     @classmethod
-    async def fetch_all_balances(cls, ssid: str, uid: int, dialect: str = "session",
-                                 lang: str = "en", auth_url: str = "", timeout: float = 12) -> dict:
-        """بالانس دمو و واقعی — ترتیبی می‌خواند (دو اتصال همزمان با یک توکن ممکن است همدیگر را قطع کنند)."""
+    async def fetch_all_balances(cls, uid: int, demo_creds: dict | None = None,
+                                 real_creds: dict | None = None, timeout: float = 12,
+                                 real_timeout: float = 25) -> dict:
+        """بالانس دمو و واقعی — هرکدام با فریم/توکن خودش، ترتیبی (نه همزمان).
+        creds: {'ssid','dialect','lang','auth_url','region_url'}؛ خالی یعنی وارد نشده.
+        خروجی علاوه بر demo/real کلید '_real_region' (سرور واقعی پیدا‌شده) دارد."""
         out: dict[str, str] = {}
-        for demo, label in ((True, "demo"), (False, "real")):
-            client = cls(ssid, uid, demo, assets=[], dialect=dialect, lang=lang, auth_url=auth_url)
+
+        async def fetch_one(creds, demo, ctimeout):
+            creds = creds or {}
+            ssid = creds.get("ssid") or ""
+            if not ssid:
+                return (f"وارد نشده — فریم {'دمو' if demo else 'واقعی'} را در ربات بفرست", "")
+            client = cls(ssid, uid, demo, assets=[],
+                         dialect=creds.get("dialect") or "session",
+                         lang=creds.get("lang") or "en",
+                         auth_url=creds.get("auth_url") or "",
+                         region_url=creds.get("region_url") or "")
             try:
-                ok = await client.connect(timeout=timeout)
-                out[label] = await client.get_balance(timeout=8) if ok else "خطا در اتصال/احراز هویت"
+                ok = await client.connect(timeout=ctimeout)
+                if not ok:
+                    return ("خطا در اتصال/احراز هویت", "")
+                return (await client.get_balance(timeout=8), client.connected_region)
             except Exception as e:
-                out[label] = f"خطا: {e}"
+                return (f"خطا: {e}", "")
             finally:
                 await client.disconnect()
-            await asyncio.sleep(1)
+
+        demo_bal, _ = await fetch_one(demo_creds, True, timeout)
+        out["demo"] = demo_bal
+        await asyncio.sleep(1)
+        real_bal, real_region = await fetch_one(real_creds, False, real_timeout)
+        out["real"] = real_bal
+        out["_real_region"] = real_region
         return out
 
     # ---------- کندل ----------

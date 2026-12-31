@@ -33,16 +33,38 @@ def init_db():
                 auth_dialect TEXT DEFAULT 'session',
                 auth_lang TEXT DEFAULT 'en',
                 auth_url TEXT DEFAULT '',
-                min_payout INTEGER DEFAULT 90
+                min_payout INTEGER DEFAULT 90,
+                demo_ssid TEXT DEFAULT '',
+                demo_dialect TEXT DEFAULT 'session',
+                demo_lang TEXT DEFAULT 'en',
+                demo_url TEXT DEFAULT '',
+                real_ssid TEXT DEFAULT '',
+                real_dialect TEXT DEFAULT 'session',
+                real_lang TEXT DEFAULT 'en',
+                real_url TEXT DEFAULT '',
+                real_region TEXT DEFAULT ''
             )""")
         # مهاجرت دیتابیس‌های قدیمی: ستون‌های جدید را اضافه کن
         cols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
         for name, ddl in (("auth_dialect", "TEXT DEFAULT 'session'"),
                           ("auth_lang", "TEXT DEFAULT 'en'"),
                           ("auth_url", "TEXT DEFAULT ''"),
-                          ("min_payout", "INTEGER DEFAULT 90")):
+                          ("min_payout", "INTEGER DEFAULT 90"),
+                          ("demo_ssid", "TEXT DEFAULT ''"),
+                          ("demo_dialect", "TEXT DEFAULT 'session'"),
+                          ("demo_lang", "TEXT DEFAULT 'en'"),
+                          ("demo_url", "TEXT DEFAULT ''"),
+                          ("real_ssid", "TEXT DEFAULT ''"),
+                          ("real_dialect", "TEXT DEFAULT 'session'"),
+                          ("real_lang", "TEXT DEFAULT 'en'"),
+                          ("real_url", "TEXT DEFAULT ''"),
+                          ("real_region", "TEXT DEFAULT ''")):
             if name not in cols:
                 c.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
+        # کپی توکن قدیمی (که دمو بود) به اسلات دمو
+        c.execute("""UPDATE users SET demo_ssid=ssid, demo_dialect=auth_dialect,
+                     demo_lang=auth_lang, demo_url=auth_url
+                     WHERE (demo_ssid IS NULL OR demo_ssid='') AND ssid != ''""")
         c.execute("""
             CREATE TABLE IF NOT EXISTS trades (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,7 +92,11 @@ def get_user(chat_id: int) -> dict:
             row = c.execute("SELECT * FROM users WHERE chat_id=?", (chat_id,)).fetchone()
         u = dict(row)
         for _k, _d in (("auth_dialect", "session"), ("auth_lang", "en"),
-                       ("auth_url", ""), ("min_payout", 90)):
+                       ("auth_url", ""), ("min_payout", 90),
+                       ("demo_ssid", ""), ("demo_dialect", "session"),
+                       ("demo_lang", "en"), ("demo_url", ""),
+                       ("real_ssid", ""), ("real_dialect", "session"),
+                       ("real_lang", "en"), ("real_url", ""), ("real_region", "")):
             if u.get(_k) is None:
                 u[_k] = _d
         u["assets_list"] = [a for a in (u["assets"] or "").split(",") if a]
@@ -80,7 +106,9 @@ def get_user(chat_id: int) -> dict:
 def update_user(chat_id: int, **fields):
     allowed = {"ssid", "uid", "is_demo", "amount", "duration", "assets",
                "auto_trade", "daily_loss_limit", "min_confidence",
-               "auth_dialect", "auth_lang", "auth_url", "min_payout"}
+               "auth_dialect", "auth_lang", "auth_url", "min_payout",
+               "demo_ssid", "demo_dialect", "demo_lang", "demo_url",
+               "real_ssid", "real_dialect", "real_lang", "real_url", "real_region"}
     fields = {k: v for k, v in fields.items() if k in allowed}
     if not fields:
         return

@@ -25,28 +25,53 @@ TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 tasks: dict[int, asyncio.Task] = {}
 
 
+def _creds_for(u: dict, demo: bool) -> dict:
+    """اعتبارنامه (توکن/سبک/زبان/آدرس) اسلات دمو یا واقعی کاربر."""
+    p = "demo" if demo else "real"
+    return {"ssid": u.get(f"{p}_ssid") or "", "dialect": u.get(f"{p}_dialect") or "session",
+            "lang": u.get(f"{p}_lang") or "en", "auth_url": u.get(f"{p}_url") or "",
+            "region_url": (u.get("real_region") or "") if not demo else ""}
+
+
 def _make_client(u: dict, assets=None) -> PocketClient:
-    return PocketClient(u.get("ssid", "") or "", u.get("uid", 0) or 0,
-                        bool(u["is_demo"]) if u.get("is_demo") is not None else True,
-                        assets=assets,
-                        dialect=u.get("auth_dialect") or "session",
-                        lang=u.get("auth_lang") or "en",
-                        auth_url=u.get("auth_url") or "")
+    demo = bool(u["is_demo"]) if u.get("is_demo") is not None else True
+    c = _creds_for(u, demo)
+    return PocketClient(c["ssid"], u.get("uid", 0) or 0, demo, assets=assets,
+                        dialect=c["dialect"], lang=c["lang"], auth_url=c["auth_url"],
+                        region_url=c["region_url"])
 
 
-def _save_parsed_account(chat_id: int, parsed: dict):
-    storage.update_user(chat_id, ssid=parsed["session"], uid=int(parsed["uid"]),
-                        auth_dialect=parsed.get("dialect") or "session",
-                        auth_lang=parsed.get("lang") or "en",
-                        auth_url=parsed.get("current_url") or "")
+def _maybe_save_region(chat_id: int, u: dict, client) -> None:
+    """سرور واقعی پیدا‌شده را ذخیره می‌کند تا دفعات بعد سریع وصل شود."""
+    try:
+        reg = getattr(client, "connected_region", "") or ""
+        if reg and not client.is_demo and reg != (u.get("real_region") or ""):
+            storage.update_user(chat_id, real_region=reg)
+    except Exception:
+        pass
 
 
-def _saved_reply(parsed: dict) -> str:
+def _save_parsed_account(chat_id: int, parsed: dict, default_demo: bool = True) -> bool:
+    """فریم را در اسلات دمو یا واقعی ذخیره می‌کند؛ برمی‌گرداند اسلات دمو بود؟"""
+    hint = parsed.get("is_demo_hint")
+    demo = bool(hint) if hint is not None else bool(default_demo)
+    p = "demo" if demo else "real"
+    storage.update_user(chat_id, uid=int(parsed["uid"]),
+                        **{f"{p}_ssid": parsed["session"],
+                           f"{p}_dialect": parsed.get("dialect") or "session",
+                           f"{p}_lang": parsed.get("lang") or "en",
+                           f"{p}_url": parsed.get("current_url") or ""})
+    return demo
+
+
+def _saved_reply(parsed: dict, demo: bool) -> str:
     dlabel = "جدید (sessionToken)" if parsed.get("dialect") == "token" else "قدیمی (session)"
-    return (f"✅ اکانت ذخیره شد!\n"
+    slot = "دمو" if demo else "واقعی"
+    return (f"✅ اکانت {slot} ذخیره شد!\n"
             f"UID: {parsed['uid']} | نوع اتصال: {dlabel} | طول توکن: {len(parsed['session'])}\n"
             "حالا دکمه «💰 بالانس» را بزن تا اتصال تست شود.\n"
             "⚠️ اگر پیامت حاوی توکن بود، پاکش کن — توکن را با کسی به اشتراک نگذار.")
+
 
 # ---------- منو ----------
 def main_menu(user: dict) -> InlineKeyboardMarkup:
@@ -75,7 +100,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"مبلغ هر ترید: {u['amount']}$ | مدت: {u['duration']} ثانیه\n"
         f"حالت انتخاب ارز: خودکار — فقط payout بالا (پیش‌فرض ≥۹۰٪، قابل تغییر در ⚙️ تنظیمات)\n\n"
         "⚠️ اول حتماً در دمو تست کن. هیچ رباتی سود تضمینی ندارد.\n"
-        "برای اتصال واقعی، از دکمه «اضافه کردن اکانت» SSID را وارد کن.",
+        "برای اتصال، از دکمه «اضافه کردن اکانت» فریم auth دمو و واقعی را بفرست (جدا ذخیره می‌شوند).",
         reply_markup=main_menu(u))
 
 
@@ -88,7 +113,8 @@ async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def trade_loop(chat_id: int, app):
     user = storage.get_user(chat_id)
     client = _make_client(user, assets=None)
-    ok = await client.connect()
+    ok = await client.connect(timeout=25 if not user["is_demo"] else 15)
+    _maybe_save_region(chat_id, user, client)
     mode = "demo" if user["is_demo"] else "real"
     if client.simulation:
         conn_txt = "⚠️ شبیه‌سازی — SSID/UID وارد نشده"
@@ -243,7 +269,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         mode_label = "🟢 دمو" if u["is_demo"] else "🔴 واقعی"
         min_pay = int(u.get("min_payout", 90) or 0)
         client = _make_client(u, assets=None)
-        ok = await client.connect()
+        ok = await client.connect(timeout=25 if not u["is_demo"] else 15)
+        _maybe_save_region(chat_id, u, client)
         if client.simulation:
             conn = "⚠️ شبیه‌سازی — SSID/UID متصل نیست (کندل‌ها مصنوعی‌اند)"
         elif ok:
@@ -273,32 +300,33 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif d == "balance":
         mode_label = "🟢 دمو" if u["is_demo"] else "🔴 واقعی"
-        if not u["ssid"] or not u["uid"]:
+        if not u.get("uid"):
             await safe_edit(q,
                 "💰 بالانس‌ها\n\n"
                 "⚠️ اکانتی متصل نیست!\n"
-                "دکمه «➕ اضافه کردن اکانت (SSID)» را بزن و SSID و UID را وارد کن.",
+                "دکمه «➕ اضافه کردن اکانت (SSID)» را بزن و فریم auth را بفرست.",
                 reply_markup=main_menu(u))
             return
-        await safe_edit(q, "💰 در حال دریافت بالانس دمو و واقعی از Pocket Option... چند ثانیه صبر کن.")
+        await safe_edit(q, "💰 در حال دریافت بالانس دمو و واقعی... ممکن است تا یک دقیقه طول بکشد (اتصال دمو + پیدا کردن سرور واقعی).")
         try:
             balances = await asyncio.wait_for(
                 PocketClient.fetch_all_balances(
-                    u["ssid"], u["uid"],
-                    dialect=u.get("auth_dialect") or "session",
-                    lang=u.get("auth_lang") or "en",
-                    auth_url=u.get("auth_url") or ""), timeout=30)
+                    uid=int(u["uid"]),
+                    demo_creds=_creds_for(u, True),
+                    real_creds=_creds_for(u, False)), timeout=60)
         except asyncio.TimeoutError:
             await safe_edit(q,
                 "💰 بالانس‌ها\n\n"
                 "⏱️ دریافت بالانس طول کشید و سرور جواب نداد.\n"
-                "SSID ممکن است منقضی باشد یا سرور واقعی برای این سشن در دسترس نباشد.\n"
-                "دوباره دکمه بالانس را بزن؛ اگر باز هم طول کشید، SSID تازه بگیر و وارد کن.",
+                "فریم‌های دمو و واقعی را تازه بگیر و دوباره بفرست (توکن‌ها زود کهنه می‌شوند).",
                 reply_markup=main_menu(storage.get_user(chat_id)))
             return
+        _reg = balances.get("_real_region") or ""
+        if _reg and _reg != (u.get("real_region") or ""):
+            storage.update_user(chat_id, real_region=_reg)
         _ok = any(str(balances.get(k, ""))[:1].isdigit() for k in ("demo", "real"))
         conn_line = ("✅ اتصال برقرار شد" if _ok else
-                     "❌ احراز هویت نشد — توکن کهنه/ردشده است؛ فریم auth تازه بفرست")
+                     "❌ احراز هویت نشد — فریم‌ها را تازه بگیر و دوباره بفرست")
         await safe_edit(q,
             "💰 بالانس‌ها\n\n"
             f"🟢 دمو: {balances.get('demo')}\n"
@@ -311,17 +339,15 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["step"] = "ssid"
         await safe_edit(q,
             "➕ اضافه کردن اکانت Pocket Option\n\n"
-            "ساده‌ترین راه: کل پیام auth مرورگر را اینجا پیست کن. ربات خودش "
-            "SSID و UID را از آن درمی‌آورد — لازم نیست جدا جدا بفرستی:\n\n"
-            "1) در مرورگر وارد حساب شو و صفحه ترید را باز کن:\n"
-            "   دمو: p.finance/.../cabinet/demo-quick-high-low\n"
-            "   واقعی: p.finance/.../cabinet/quick-high-low\n"
-            "2) F12 -> Network -> WS -> روی اتصال demo-api-eu (دمو) یا api-eu (واقعی) کلیک کن\n"
-            "3) تب Messages -> پیام خروجی 42[\"auth\",{...}] را کامل کپی کن\n"
-            "4) همینجا پیستش کن و بفرست ✅\n\n"
-            "راه قدیمی هم هست: فقط توکن (session/sessionToken) را بفرست، بعد UID را جدا می‌پرسد.\n"
-            "⚠️ توکن را هیچ‌جا (حتی اینجا در چت با من) نفرست؛ فقط داخل ربات. بعد از لاگ‌اوت هم باطل می‌شود.\n\n"
-            "حالا فریم auth را بفرست (یا /cancel):")
+            "فریم دمو و فریم واقعی **جدا جدا** ذخیره می‌شوند؛ هر دو را بفرست:\n\n"
+            "1) فریم دمو: صفحه دمو (demo-quick-high-low) را باز کن\n"
+            "2) فریم واقعی: صفحه واقعی (cabinet/quick-high-low) را باز کن\n"
+            "در هر دو: F12 -> Network -> WS -> اتصال demo-api-eu (دمو) یا api-* (واقعی) "
+            "-> تب Messages -> پیام خروجی 42[\"auth\",{...}] را کامل کپی کن\n"
+            "3) هر فریم را اینجا پیست کن و بفرست — ربات خودش تشخیص می‌دهد دمو است یا واقعی "
+            "و SSID/UID را درمی‌آورد ✅\n\n"
+            "⚠️ توکن را هیچ‌جا جز داخل ربات نفرست و بعد از لاگ‌اوت باطل می‌شود.\n"
+            "حالا اولین فریم را بفرست (یا /cancel):")
 
     elif d == "settings":
         pay_now = int(u.get("min_payout", 90) or 0)
@@ -372,6 +398,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if u["is_demo"]:
             await update.message.reply_text("الان در حالت دمو هستی؛ برای ترید واقعی اول از دکمه تغییر اکانت REAL را تأیید کن.",
                                             reply_markup=main_menu(u))
+        elif not _creds_for(u, False)["ssid"]:
+            await update.message.reply_text(
+                "اول فریم auth اکانت واقعی را بفرست (از صفحه ترید واقعی با دکمه «اضافه کردن اکانت») "
+                "و با دکمه «💰 بالانس» تستش کن؛ بعد CONFIRM_REAL را بفرست.",
+                reply_markup=main_menu(u))
         elif chat_id in tasks and not tasks[chat_id].done():
             await update.message.reply_text("ترید خودکار واقعی همین حالا در حال اجراست.", reply_markup=main_menu(u))
         else:
@@ -384,10 +415,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if step == "ssid":
         parsed = parse_auth_frame(text)
         if parsed.get("session") and parsed.get("uid"):
-            _save_parsed_account(chat_id, parsed)
+            _demo = _save_parsed_account(chat_id, parsed, bool(storage.get_user(chat_id)["is_demo"]))
             ctx.user_data["step"] = None
             ctx.user_data.pop("ssid", None)
-            await update.message.reply_text(_saved_reply(parsed),
+            await update.message.reply_text(_saved_reply(parsed, _demo),
                                             reply_markup=main_menu(storage.get_user(chat_id)))
             return
         if parsed.get("session"):
@@ -415,10 +446,12 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await update.message.reply_text("UID باید عدد باشد. دوباره بفرست یا /cancel")
             return
-        storage.update_user(chat_id, ssid=ctx.user_data.get("ssid", ""), uid=uid,
-                            auth_dialect=ctx.user_data.get("dialect") or "session",
-                            auth_lang=ctx.user_data.get("lang") or "en",
-                            auth_url=ctx.user_data.get("auth_url") or "")
+        _p = "real" if not storage.get_user(chat_id)["is_demo"] else "demo"
+        storage.update_user(chat_id, uid=uid,
+                            **{f"{_p}_ssid": ctx.user_data.get("ssid", ""),
+                               f"{_p}_dialect": ctx.user_data.get("dialect") or "session",
+                               f"{_p}_lang": ctx.user_data.get("lang") or "en",
+                               f"{_p}_url": ctx.user_data.get("auth_url") or ""})
         ctx.user_data["step"] = None
         await update.message.reply_text(
             "✅ اکانت ذخیره شد. اول با حالت دمو تست کن.\n"
@@ -440,8 +473,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # پیست مستقیم فریم auth (بدون زدن دکمه) هم قبول است
     parsed = parse_auth_frame(text)
     if parsed.get("session") and parsed.get("uid"):
-        _save_parsed_account(chat_id, parsed)
-        await update.message.reply_text(_saved_reply(parsed),
+        _demo = _save_parsed_account(chat_id, parsed, bool(storage.get_user(chat_id)["is_demo"]))
+        await update.message.reply_text(_saved_reply(parsed, _demo),
                                         reply_markup=main_menu(storage.get_user(chat_id)))
         return
 
