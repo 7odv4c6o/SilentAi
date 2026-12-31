@@ -264,9 +264,41 @@ async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("لغو شد.", reply_markup=main_menu(storage.get_user(update.effective_chat.id)))
 
 
+def start_health_server():
+    """اگر پلتفرم میزبان پورت می‌خواهد (Uppcoder, Render, Koyeb ...) یک وب‌سرور کوچک بالا می‌آورد.
+    ربات تلگرام با Long Polling کار می‌کند و به پورت نیازی ندارد، ولی بعضی پلتفرم‌ها
+    اپی که پورت باز نکند را «کرش‌کرده» حساب می‌کنند. با تنظیم متغیر PORT فعال می‌شود."""
+    port = os.environ.get("PORT")
+    if not port:
+        return
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"Pocket Option bot is alive"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("0.0.0.0", int(port)), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("health server on 0.0.0.0:%s", port)
+
+
 def main():
     if not TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN در .env تنظیم نشده!")
+    start_health_server()
     storage.init_db()
     app = Application.builder().token(TOKEN).build()
 
