@@ -35,7 +35,8 @@ def main_menu(user: dict) -> InlineKeyboardMarkup:
          InlineKeyboardButton("📈 آمار به تفکیک ارز", callback_data="stats_asset")],
         [InlineKeyboardButton("📜 آخرین تریدها", callback_data="history"),
          InlineKeyboardButton("💰 بالانس", callback_data="balance")],
-        [InlineKeyboardButton("➕ اضافه کردن اکانت (SSID)", callback_data="add_account")],
+        [InlineKeyboardButton("🔍 تحلیل و وضعیت اتصال", callback_data="scan_now"),
+         InlineKeyboardButton("➕ اضافه کردن اکانت (SSID)", callback_data="add_account")],
         [InlineKeyboardButton("⚙️ تنظیمات", callback_data="settings")],
     ]
     return InlineKeyboardMarkup(kb)
@@ -85,6 +86,8 @@ async def trade_loop(chat_id: int, app):
                     break
                 candles = await client.get_candles(asset, 60, 60)
                 sig = analyze(candles, min_confidence=user["min_confidence"])
+                log.info("scan %s -> %s %s%%", asset, sig["signal"] or "no-signal",
+                         sig.get("confidence", 0))
                 if not sig["signal"]:
                     continue
                 tid = storage.add_trade(chat_id, asset, sig["signal"],
@@ -103,6 +106,7 @@ async def trade_loop(chat_id: int, app):
                     storage.close_trade(tid, "loss", 0)
                     await app.bot.send_message(chat_id, f"⚠️ خطا در ثبت ترید: {res.get('error')}")
                 await asyncio.sleep(3)
+            log.info("trade_loop %s: یک دور اسکن تمام شد، ۱۵ ثانیه صبر", chat_id)
             await asyncio.sleep(15)
     except asyncio.CancelledError:
         pass
@@ -112,6 +116,20 @@ async def trade_loop(chat_id: int, app):
 
 
 # ---------- دکمه‌ها ----------
+async def safe_edit(q, text: str, **kwargs):
+    """ویرایش پیام بدون خطای «Message is not modified»."""
+    try:
+        await q.edit_message_text(text, **kwargs)
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            # همان محتوا؛ نیازی به ویرایش نیست
+            return
+        try:
+            await q.message.reply_text(text, **kwargs)
+        except Exception:
+            log.exception("safe_edit failed")
+
+
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -124,21 +142,21 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             storage.update_user(chat_id, auto_trade=0)
             if chat_id in tasks:
                 tasks[chat_id].cancel()
-            await q.edit_message_text("⏸ متوقف شد.", reply_markup=main_menu(storage.get_user(chat_id)))
+            await safe_edit(q, "⏸ متوقف شد.", reply_markup=main_menu(storage.get_user(chat_id)))
         else:
             if not u["is_demo"]:
-                await q.edit_message_text(
+                await safe_edit(q, 
                     "🔴 حالت واقعی فعال است! برای شروع، اول بنویس: CONFIRM_REAL\n"
                     "یا برگرد به دمو.", reply_markup=main_menu(u))
                 return
             storage.update_user(chat_id, auto_trade=1)
             tasks[chat_id] = asyncio.create_task(trade_loop(chat_id, ctx.application))
-            await q.edit_message_text("▶️ ترید خودکار در حالت دمو شروع شد...", reply_markup=main_menu(storage.get_user(chat_id)))
+            await safe_edit(q, "▶️ ترید خودکار در حالت دمو شروع شد...", reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d == "switch_mode":
         if u["is_demo"]:
             ctx.user_data["step"] = "real_confirm"
-            await q.edit_message_text(
+            await safe_edit(q, 
                 "🔴 سوییچ به اکانت واقعی\n\n"
                 "این یعنی پول واقعی‌ات ترید می‌شود و ممکن است ضرر کنی.\n"
                 "برای تأیید، دقیقاً بنویس: REAL\n"
@@ -147,23 +165,28 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             storage.update_user(chat_id, is_demo=1, auto_trade=0)
             if chat_id in tasks:
                 tasks[chat_id].cancel()
-            await q.edit_message_text("🟢 برگشتی به اکانت دمو.", reply_markup=main_menu(storage.get_user(chat_id)))
+            await safe_edit(q, "🟢 برگشتی به اکانت دمو.", reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d == "stats":
-        for mode, label in [("demo", "دمو"), ("real", "واقعی")]:
-            s = storage.stats(chat_id, mode)
-            if s["total"]:
-                await q.message.reply_text(
-                    f"📊 آمار {label}:\nکل ترید: {s['total']} | برد: {s['wins']} | باخت: {s['losses']}\n"
-                    f"وین‌ریت: {s['winrate']}٪ | سود خالص: {s['profit']:+.2f}$")
-        await q.edit_message_text("آمار بالا ارسال شد 👆", reply_markup=main_menu(u))
+        lines = ["📊 آمار تریدها:"]
+        for mode, label in [("demo", "🟢 دمو"), ("real", "🔴 واقعی")]:
+            st = storage.stats(chat_id, mode)
+            if st["total"]:
+                lines.append(
+                    f"\n{label}\n"
+                    f"کل: {st['total']} | برد: {st['wins']} | باخت: {st['losses']}\n"
+                    f"وین‌ریت: {st['winrate']}٪ | سود خالص: {st['profit']:+.2f}$")
+            else:
+                lines.append(f"\n{label}\nهنوز تریدی ثبت نشده.")
+        lines.append("\n➕ برای دیدن جزئیات هر ارز: دکمه «آمار به تفکیک ارز»")
+        await safe_edit(q, "\n".join(lines), reply_markup=main_menu(u))
 
     elif d == "stats_asset":
         rows = storage.stats_by_asset(chat_id)
         txt = "📈 به تفکیک ارز:\n" + ("\n".join(
             f"• {r['asset']}: {r['n']} ترید | وین‌ریت {r['winrate']}٪ | {r['profit']:+.2f}$" for r in rows)
             or "هنوز تریدی ثبت نشده.")
-        await q.edit_message_text(txt, reply_markup=main_menu(u))
+        await safe_edit(q, txt, reply_markup=main_menu(u))
 
     elif d == "history":
         rows = storage.recent_trades(chat_id, 10)
@@ -171,19 +194,64 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"{'✅' if r['result']=='win' else '❌' if r['result']=='loss' else '⏳'} "
             f"{r['asset']} {r['direction']} | {r['profit']:+.2f}$ ({r['mode']})" for r in rows)
             or "هنوز تریدی نیست.")
-        await q.edit_message_text(txt, reply_markup=main_menu(u))
+        await safe_edit(q, txt, reply_markup=main_menu(u))
+
+    elif d == "scan_now":
+        await safe_edit(q, "🔍 در حال تحلیل بازار و بررسی اتصال... چند لحظه صبر کن.")
+        mode_label = "🟢 دمو" if u["is_demo"] else "🔴 واقعی"
+        client = PocketClient(u["ssid"], u["uid"], bool(u["is_demo"]))
+        ok = await client.connect()
+        if client.simulation:
+            conn = "⚠️ شبیه‌سازی — SSID/UID متصل نیست (کندل‌ها مصنوعی‌اند)"
+        elif ok:
+            conn = "✅ اتصال به Pocket Option برقرار است"
+        else:
+            conn = "❌ اتصال برقرار نشد (SSID منقضی یا UID اشتباه)"
+        lines = [f"🔍 وضعیت — حالت {mode_label}", conn, ""]
+        for asset in u["assets_list"]:
+            candles = await client.get_candles(asset, 60, 60)
+            sig = analyze(candles, min_confidence=u["min_confidence"])
+            if sig["signal"]:
+                lines.append(f"• {asset}: {sig['signal']} با اطمینان {sig['confidence']}٪")
+            else:
+                lines.append(f"• {asset}: بدون سیگنال (اطمینان کافی نیست)")
+        await client.disconnect()
+        lines.append(f"\nحد نصاب اطمینان: {u['min_confidence']}٪")
+        await safe_edit(q, "\n".join(lines), reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d == "balance":
+        mode_label = "🟢 حساب دمو" if u["is_demo"] else "🔴 حساب واقعی"
+        if not u["ssid"] or not u["uid"]:
+            await safe_edit(q,
+                f"💰 بالانس — {mode_label}\n\n"
+                "⚠️ اکانتی متصل نیست!\n"
+                "دکمه «➕ اضافه کردن اکانت (SSID)» را بزن و SSID و UID را وارد کن.",
+                reply_markup=main_menu(u))
+            return
         client = PocketClient(u["ssid"], u["uid"], bool(u["is_demo"]))
-        await client.connect()
+        ok = await client.connect()
         bal = await client.get_balance()
         await client.disconnect()
-        await q.edit_message_text(f"💰 بالانس ({'دمو' if u['is_demo'] else 'واقعی'}): {bal}",
-                                  reply_markup=main_menu(u))
+        if client.simulation or not ok:
+            await safe_edit(q,
+                f"💰 بالانس — {mode_label}\n\n"
+                "⚠️ اتصال به Pocket Option برقرار نشد (حالت شبیه‌سازی)\n"
+                f"SSID ذخیره‌شده: {'✅' if u['ssid'] else '❌'} | UID: {u['uid'] or '❌'}\n\n"
+                "احتمال‌ها:\n"
+                "• SSID منقضی شده (لاگ‌اوت/لاگین کن و دوباره بگیر)\n"
+                "• کتابخانه pocket-option نصب نیست\n"
+                "• UID اشتباه است",
+                reply_markup=main_menu(u))
+        else:
+            await safe_edit(q,
+                f"💰 بالانس — {mode_label}\n\n"
+                f"موجودی: {bal}\n"
+                f"اتصال: ✅ برقرار (SSID + UID ثبت شده)",
+                reply_markup=main_menu(u))
 
     elif d == "add_account":
         ctx.user_data["step"] = "ssid"
-        await q.edit_message_text(
+        await safe_edit(q, 
             "➕ اضافه کردن اکانت Pocket Option\n\n"
             "SSID و UID را از مرورگر بردار (راهنما در README):\n"
             "1) در مرورگر وارد pocketoption.com شو و اکانت دمو را انتخاب کن\n"
@@ -200,21 +268,21 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
              InlineKeyboardButton("مدت 120s", callback_data="dur_120")],
             [InlineKeyboardButton("🔙 منو", callback_data="back")],
         ])
-        await q.edit_message_text(
+        await safe_edit(q, 
             f"⚙️ مبلغ: {u['amount']}$ | مدت: {u['duration']}s | حد ضرر روزانه: {u['daily_loss_limit']}$\n"
             f"حد نصاب اطمینان: {u['min_confidence']}٪", reply_markup=kb)
 
     elif d.startswith("amt_"):
         delta = 0.5 if d == "amt_up" else -0.5
         storage.update_user(chat_id, amount=max(0.5, round(u["amount"] + delta, 2)))
-        await q.edit_message_text("✅ مبلغ به‌روز شد.", reply_markup=main_menu(storage.get_user(chat_id)))
+        await safe_edit(q, "✅ مبلغ به‌روز شد.", reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d.startswith("dur_"):
         storage.update_user(chat_id, duration=int(d.split("_")[1]))
-        await q.edit_message_text("✅ مدت به‌روز شد.", reply_markup=main_menu(storage.get_user(chat_id)))
+        await safe_edit(q, "✅ مدت به‌روز شد.", reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d == "back":
-        await q.edit_message_text("منو:", reply_markup=main_menu(u))
+        await safe_edit(q, "منو:", reply_markup=main_menu(u))
 
 
 # ---------- گفتگوهای متنی (مدیریت با step در user_data) ----------
@@ -337,7 +405,8 @@ def main():
     app.add_error_handler(on_error)
 
     print("🤖 Bot started...")
-    app.run_polling()
+    # allowed_updates را صریح می‌دهیم تا کلیک دکمه‌ها (callback_query) حتماً دریافت شود
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
 if __name__ == "__main__":
