@@ -46,12 +46,12 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     mode = "دمو" if u["is_demo"] else "واقعی"
     await update.message.reply_text(
         "👋 سلام! ربات ترید Pocket Option آماده است.\n\n"
-        f"حالت فعلی: **{mode}** (پیش‌فرض همیشه دمو است)\n"
+        f"حالت فعلی: «{mode}» (پیش‌فرض همیشه دمو است)\n"
         f"مبلغ هر ترید: {u['amount']}$ | مدت: {u['duration']} ثانیه\n"
         f"ارزها: {', '.join(u['assets_list'])}\n\n"
         "⚠️ اول حتماً در دمو تست کن. هیچ رباتی سود تضمینی ندارد.\n"
         "برای اتصال واقعی، از دکمه «اضافه کردن اکانت» SSID را وارد کن.",
-        reply_markup=main_menu(u), parse_mode="Markdown")
+        reply_markup=main_menu(u))
 
 
 async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -139,11 +139,10 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if u["is_demo"]:
             ctx.user_data["step"] = "real_confirm"
             await q.edit_message_text(
-                "🔴 **سوییچ به اکانت واقعی**\n\n"
+                "🔴 سوییچ به اکانت واقعی\n\n"
                 "این یعنی پول واقعی‌ات ترید می‌شود و ممکن است ضرر کنی.\n"
-                "برای تأیید، دقیقاً بنویس: `REAL`\n"
-                "برای انصراف: /cancel",
-                parse_mode="Markdown")
+                "برای تأیید، دقیقاً بنویس: REAL\n"
+                "برای انصراف: /cancel")
         else:
             storage.update_user(chat_id, is_demo=1, auto_trade=0)
             if chat_id in tasks:
@@ -185,12 +184,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif d == "add_account":
         ctx.user_data["step"] = "ssid"
         await q.edit_message_text(
-            "➕ **اضافه کردن اکانت Pocket Option**\n\n"
+            "➕ اضافه کردن اکانت Pocket Option\n\n"
             "SSID و UID را از مرورگر بردار (راهنما در README):\n"
             "1) در مرورگر وارد pocketoption.com شو و اکانت دمو را انتخاب کن\n"
             "2) F12 -> Application -> Cookies -> pocketoption.com -> مقدار ssid\n"
             "3) UID را از پیام auth در تب Network (WS) بردار\n\n"
-            "حالا SSID را بفرست (یا /cancel):", parse_mode="Markdown")
+            "حالا SSID را بفرست (یا /cancel):")
 
     elif d == "settings":
         kb = InlineKeyboardMarkup([
@@ -295,6 +294,32 @@ def start_health_server():
     log.info("health server on 0.0.0.0:%s", port)
 
 
+async def log_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """هر آپدیتی که به ربات می‌رسد را لاگ می‌کند (برای عیب‌یابی دکمه‌ها)."""
+    try:
+        if update.callback_query is not None:
+            log.info("🔘 CALLBACK RECEIVED: %s", update.callback_query.data)
+        elif update.message is not None and update.message.text:
+            log.info("💬 MESSAGE RECEIVED: %s", update.message.text[:40])
+    except Exception:
+        pass
+
+
+async def on_error(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """خطاها را در لاگ ثبت و به کاربر هم گزارش می‌کند تا دیگر «سکوت» نبینیم."""
+    log.exception("handler error: %s", ctx.error)
+    try:
+        if update and update.effective_chat:
+            await ctx.bot.send_message(
+                update.effective_chat.id,
+                f"⚠️ خطا:\n{type(ctx.error).__name__}: {ctx.error}")
+        elif update and update.callback_query:
+            await update.callback_query.answer(
+                f"⚠️ {type(ctx.error).__name__}: {str(ctx.error)[:150]}", show_alert=True)
+    except Exception:
+        pass
+
+
 def main():
     if not TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN در .env تنظیم نشده!")
@@ -302,11 +327,14 @@ def main():
     storage.init_db()
     app = Application.builder().token(TOKEN).build()
 
+    from telegram.ext import TypeHandler
+    app.add_handler(TypeHandler(object, log_update), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", menu))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_error_handler(on_error)
 
     print("🤖 Bot started...")
     app.run_polling()
