@@ -6,8 +6,7 @@ SSID و UID از bot.db خوانده می‌شود (همان‌هایی که د�
 import asyncio
 import sqlite3
 
-from analysis import analyze
-from pocket_client import DEFAULT_ASSETS, PocketClient
+from pocket_client import PocketClient
 
 
 def load_account():

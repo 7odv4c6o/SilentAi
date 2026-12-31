@@ -35,7 +35,7 @@ def main_menu(user: dict) -> InlineKeyboardMarkup:
          InlineKeyboardButton("📈 آمار به تفکیک ارز", callback_data="stats_asset")],
         [InlineKeyboardButton("📜 آخرین تریدها", callback_data="history"),
          InlineKeyboardButton("💰 بالانس", callback_data="balance")],
-        [InlineKeyboardButton("🔍 تحلیل و وضعیت اتصال", callback_data="scan_now"),
+        [InlineKeyboardButton("🔍 اسکن خودکار همه ارزها", callback_data="scan_now"),
          InlineKeyboardButton("➕ اضافه کردن اکانت (SSID)", callback_data="add_account")],
         [InlineKeyboardButton("⚙️ تنظیمات", callback_data="settings")],
     ]
@@ -49,7 +49,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "👋 سلام! ربات ترید Pocket Option آماده است.\n\n"
         f"حالت فعلی: «{mode}» (پیش‌فرض همیشه دمو است)\n"
         f"مبلغ هر ترید: {u['amount']}$ | مدت: {u['duration']} ثانیه\n"
-        f"ارزها: {', '.join(u['assets_list'])}\n\n"
+        f"حالت انتخاب ارز: خودکار — همه ارزهای فعال (بهترین درصد اول)\n\n"
         "⚠️ اول حتماً در دمو تست کن. هیچ رباتی سود تضمینی ندارد.\n"
         "برای اتصال واقعی، از دکمه «اضافه کردن اکانت» SSID را وارد کن.",
         reply_markup=main_menu(u))
@@ -63,7 +63,7 @@ async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ---------- حلقه ترید خودکار ----------
 async def trade_loop(chat_id: int, app):
     user = storage.get_user(chat_id)
-    client = PocketClient(user["ssid"], user["uid"], bool(user["is_demo"]))
+    client = PocketClient(user["ssid"], user["uid"], bool(user["is_demo"]), assets=None)
     ok = await client.connect()
     mode = "demo" if user["is_demo"] else "real"
     await app.bot.send_message(chat_id,
@@ -80,32 +80,44 @@ async def trade_loop(chat_id: int, app):
                 await app.bot.send_message(chat_id,
                     "🛑 حد ضرر روزانه رسید — ترید خودکار متوقف شد.")
                 break
-            for asset in user["assets_list"]:
-                user = storage.get_user(chat_id)
-                if not user["auto_trade"]:
-                    break
-                candles = await client.get_candles(asset, 60, 60)
-                sig = analyze(candles, min_confidence=user["min_confidence"])
-                log.info("scan %s -> %s %s%%", asset, sig["signal"] or "no-signal",
-                         sig.get("confidence", 0))
-                if not sig["signal"]:
-                    continue
-                tid = storage.add_trade(chat_id, asset, sig["signal"],
+            # اسکن خودکار همه ارزهای فعال و انتخاب بهترین سیگنال (اطمینان، بعد payout)
+            results = await client.scan_assets(timeframe=60, count=60,
+                                               min_confidence=user["min_confidence"])
+            user = storage.get_user(chat_id)
+            if not user["auto_trade"]:
+                break
+            candidates = [r for r in results if r.get("signal")]
+            if candidates:
+                best = candidates[0]
+                asset = best["asset"]
+                payout_txt = f" | payout {best['payout']}٪" if best.get("payout") else ""
+                log.info("auto-scan best: %s %s conf=%s%% payout=%s%%",
+                         asset, best["signal"], best.get("confidence", 0), best.get("payout", 0))
+                tid = storage.add_trade(chat_id, asset, best["signal"],
                                         user["amount"], user["duration"], mode)
                 await app.bot.send_message(chat_id,
-                    f"🎯 سیگنال {sig['signal']} روی {asset} | اطمینان {sig['confidence']}٪\n"
+                    f"🎯 بهترین سیگنال خودکار: {best['signal']} روی {asset} | اطمینان {best['confidence']}٪{payout_txt}\n"
                     f"مبلغ {user['amount']}$ | مدت {user['duration']}s\n"
-                    f"دلیل‌ها: {'؛ '.join(sig['reasons'][:3])}")
-                res = await client.place_order(asset, user["amount"], sig["signal"], user["duration"])
+                    f"دلیل‌ها: {'؛ '.join(best.get('reasons', [])[:3])}")
+                res = await client.place_order(asset, user["amount"], best["signal"], user["duration"])
                 if res.get("ok"):
                     storage.close_trade(tid, "win" if res["win"] else "loss", res["profit"])
                     emoji = "✅ سود" if res["win"] else "❌ ضرر"
                     await app.bot.send_message(chat_id,
-                        f"{emoji} — {asset} {sig['signal']} | سود/ضرر: {res['profit']:+.2f}$")
+                        f"{emoji} — {asset} {best['signal']} | سود/ضرر: {res['profit']:+.2f}$")
                 else:
-                    storage.close_trade(tid, "loss", 0)
+                    try:
+                        storage.delete_trade(tid)
+                    except Exception:
+                        storage.close_trade(tid, "error", 0)
                     await app.bot.send_message(chat_id, f"⚠️ خطا در ثبت ترید: {res.get('error')}")
                 await asyncio.sleep(3)
+            else:
+                top = results[0] if results else {}
+                log.info("auto-scan %s: سیگنالی بالای حدنصاب نبود (بهترین: %s با %s٪ payout=%s٪، بررسی‌شده: %s ارز)",
+                         chat_id, top.get("asset"), top.get("confidence", 0),
+                         top.get("payout", 0), len(results))
+
             log.info("trade_loop %s: یک دور اسکن تمام شد، ۱۵ ثانیه صبر", chat_id)
             await asyncio.sleep(15)
     except asyncio.CancelledError:
@@ -197,9 +209,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_edit(q, txt, reply_markup=main_menu(u))
 
     elif d == "scan_now":
-        await safe_edit(q, "🔍 در حال تحلیل بازار و بررسی اتصال... چند لحظه صبر کن.")
+        await safe_edit(q, "🔍 در حال اسکن خودکار همه ارزهای فعال... ممکن است کمی طول بکشد.")
         mode_label = "🟢 دمو" if u["is_demo"] else "🔴 واقعی"
-        client = PocketClient(u["ssid"], u["uid"], bool(u["is_demo"]), assets=u["assets_list"])
+        client = PocketClient(u["ssid"], u["uid"], bool(u["is_demo"]), assets=None)
         ok = await client.connect()
         if client.simulation:
             conn = "⚠️ شبیه‌سازی — SSID/UID متصل نیست (کندل‌ها مصنوعی‌اند)"
@@ -207,16 +219,23 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             conn = "✅ اتصال به Pocket Option برقرار است"
         else:
             conn = "❌ اتصال برقرار نشد (SSID منقضی یا UID اشتباه)"
-        lines = [f"🔍 وضعیت — حالت {mode_label}", conn, ""]
-        for asset in u["assets_list"]:
-            candles = await client.get_candles(asset, 60, 60)
-            sig = analyze(candles, min_confidence=u["min_confidence"])
-            if sig["signal"]:
-                lines.append(f"• {asset}: {sig['signal']} با اطمینان {sig['confidence']}٪")
-            else:
-                lines.append(f"• {asset}: بدون سیگنال (اطمینان کافی نیست)")
+        results = []
+        if ok:
+            results = await client.scan_assets(timeframe=60, count=60,
+                                               min_confidence=u["min_confidence"])
         await client.disconnect()
-        lines.append(f"\nحد نصاب اطمینان: {u['min_confidence']}٪")
+        lines = [f"🔍 اسکن خودکار همه ارزها — حالت {mode_label}", conn,
+                 f"ارز بررسی‌شده: {len(results)}", ""]
+        candidates = [r for r in results if r.get("signal")]
+        shown = candidates[:10] if candidates else results[:5]
+        if shown:
+            lines.append("🏆 بهترین سیگنال‌ها:" if candidates else "نزدیک‌ترین‌ها (بدون سیگنال کافی):")
+            for r in shown:
+                payout = f"{r['payout']}٪" if r.get("payout") else "-"
+                lines.append(f"• {r['asset']}: {r.get('signal') or 'بدون سیگنال'} | اطمینان {r.get('confidence', 0)}٪ | payout {payout}")
+        else:
+            lines.append("داده‌ای از بازار نیامد (اتصال یا کندل کافی نیست).")
+        lines.append(f"\nحد نصاب اطمینان: {u['min_confidence']}٪ — ترید خودکار بهترین مورد را می‌زند.")
         await safe_edit(q, "\n".join(lines), reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d == "balance":
@@ -229,7 +248,17 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 reply_markup=main_menu(u))
             return
         await safe_edit(q, "💰 در حال دریافت بالانس دمو و واقعی از Pocket Option... چند ثانیه صبر کن.")
-        balances = await PocketClient.fetch_all_balances(u["ssid"], u["uid"])
+        try:
+            balances = await asyncio.wait_for(
+                PocketClient.fetch_all_balances(u["ssid"], u["uid"]), timeout=30)
+        except asyncio.TimeoutError:
+            await safe_edit(q,
+                "💰 بالانس‌ها\n\n"
+                "⏱️ دریافت بالانس طول کشید و سرور جواب نداد.\n"
+                "SSID ممکن است منقضی باشد یا سرور واقعی برای این سشن در دسترس نباشد.\n"
+                "دوباره دکمه بالانس را بزن؛ اگر باز هم طول کشید، SSID تازه بگیر و وارد کن.",
+                reply_markup=main_menu(storage.get_user(chat_id)))
+            return
         await safe_edit(q,
             "💰 بالانس‌ها\n\n"
             f"🟢 دمو: {balances.get('demo')}\n"
