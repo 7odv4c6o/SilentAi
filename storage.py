@@ -29,8 +29,20 @@ def init_db():
                 assets TEXT DEFAULT '',
                 auto_trade INTEGER DEFAULT 0,
                 daily_loss_limit REAL DEFAULT 10.0,
-                min_confidence INTEGER DEFAULT 62
+                min_confidence INTEGER DEFAULT 62,
+                auth_dialect TEXT DEFAULT 'session',
+                auth_lang TEXT DEFAULT 'en',
+                auth_url TEXT DEFAULT '',
+                min_payout INTEGER DEFAULT 90
             )""")
+        # مهاجرت دیتابیس‌های قدیمی: ستون‌های جدید را اضافه کن
+        cols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
+        for name, ddl in (("auth_dialect", "TEXT DEFAULT 'session'"),
+                          ("auth_lang", "TEXT DEFAULT 'en'"),
+                          ("auth_url", "TEXT DEFAULT ''"),
+                          ("min_payout", "INTEGER DEFAULT 90")):
+            if name not in cols:
+                c.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
         c.execute("""
             CREATE TABLE IF NOT EXISTS trades (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -57,18 +69,26 @@ def get_user(chat_id: int) -> dict:
             c.commit()
             row = c.execute("SELECT * FROM users WHERE chat_id=?", (chat_id,)).fetchone()
         u = dict(row)
+        for _k, _d in (("auth_dialect", "session"), ("auth_lang", "en"),
+                       ("auth_url", ""), ("min_payout", 90)):
+            if u.get(_k) is None:
+                u[_k] = _d
         u["assets_list"] = [a for a in (u["assets"] or "").split(",") if a]
         return u
 
 
 def update_user(chat_id: int, **fields):
     allowed = {"ssid", "uid", "is_demo", "amount", "duration", "assets",
-               "auto_trade", "daily_loss_limit", "min_confidence"}
+               "auto_trade", "daily_loss_limit", "min_confidence",
+               "auth_dialect", "auth_lang", "auth_url", "min_payout"}
     fields = {k: v for k, v in fields.items() if k in allowed}
     if not fields:
         return
     sets = ", ".join(f"{k}=?" for k in fields)
     with _lock, _conn() as c:
+        # اگر کاربر هنوز ردیف ندارد (مثلاً پیست مستقیم فریم بدون /start)، اول بساز
+        c.execute("INSERT OR IGNORE INTO users (chat_id, assets) VALUES (?, ?)",
+                  (chat_id, ",".join(DEFAULT_ASSETS)))
         c.execute(f"UPDATE users SET {sets} WHERE chat_id=?", (*fields.values(), chat_id))
         c.commit()
 

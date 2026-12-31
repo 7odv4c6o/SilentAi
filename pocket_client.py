@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import asyncio
 import decimal
+import json
 import logging
+import re
 import time
 
 from analysis import analyze, simulate_candles
@@ -30,10 +32,149 @@ log = logging.getLogger("pocket")
 
 DEFAULT_ASSETS = ["EURUSD_otc", "GBPUSD_otc", "EURGBP_otc", "USDJPY_otc", "AUDCAD_otc"]
 
+_fix_types_patched = False
+
+
+def _patch_fix_types() -> None:
+    """باگ کتابخانه: _make_data برای dict به‌جای .items() روی کلیدها پیمایش می‌کند.
+    با این پچ، payload دیکشنری (auth به سبک sessionToken) می‌تواند ارسال شود."""
+    global _fix_types_patched
+    if _fix_types_patched:
+        return
+    _fix_types_patched = True
+    try:
+        import enum as _enum
+
+        import pydantic as _pydantic
+
+        from pocket_option.middlewares import FixTypesMiddleware, _HasSpecDump
+
+        def _fixed(cls, v):
+            if isinstance(v, _HasSpecDump):
+                return v.__spec_dump__()
+            if isinstance(v, dict):
+                return {k: cls._make_data(val) for k, val in v.items()}
+            if isinstance(v, (list, tuple, set)):
+                return [cls._make_data(it) for it in v]
+            if isinstance(v, _enum.Enum):
+                return v.value
+            if isinstance(v, _pydantic.BaseModel):
+                return v.model_dump(mode="json", by_alias=True)
+            return v
+
+        FixTypesMiddleware._make_data = classmethod(_fixed)
+    except Exception:
+        pass
+
+
+def parse_auth_frame(text: str) -> dict:
+    """فریم auth مرورگر را پارس می‌کند. ورودی می‌تواند یکی از این‌ها باشد:
+      - فریم کامل: 42["auth",{"sessionToken":"...","uid":"...","lang":"en","currentUrl":"...","isChart":1}]
+      - فریم قدیمی: 42["auth",{"session":"...","isDemo":1,"uid":123,"platform":2}]
+      - متن بازشده‌ی DevTools (با شماره خط و کوتیشن‌های معمولی)
+      - فقط توکن تنها (۳۲ کاراکتر)
+    خروجی: {session, uid, dialect: 'token'|'session'|None, lang, current_url, is_demo_hint, platform}
+    """
+    out = {"session": "", "uid": 0, "dialect": None, "lang": "",
+           "current_url": "", "is_demo_hint": None, "platform": 2}
+    if not text:
+        return out
+    raw = str(text).strip()
+
+    def _from_payload(payload: dict) -> None:
+        tok = payload.get("sessionToken")
+        sess = payload.get("session")
+        if tok:
+            out["session"] = str(tok)
+            out["dialect"] = "token"
+        elif sess:
+            out["session"] = str(sess)
+            out["dialect"] = "session"
+        try:
+            out["uid"] = int(payload.get("uid") or 0)
+        except Exception:
+            out["uid"] = 0
+        if payload.get("lang"):
+            out["lang"] = str(payload["lang"])
+        if payload.get("currentUrl"):
+            out["current_url"] = str(payload["currentUrl"])
+        if payload.get("isDemo") is not None:
+            try:
+                out["is_demo_hint"] = bool(int(payload["isDemo"]))
+            except Exception:
+                pass
+        try:
+            out["platform"] = int(payload.get("platform") or 2)
+        except Exception:
+            pass
+
+    # تلاش ۱: JSON کامل
+    cand = raw[2:].strip() if raw.startswith("42") else raw
+    for attempt in (cand, raw):
+        try:
+            parsed = json.loads(attempt)
+        except Exception:
+            continue
+        if isinstance(parsed, list) and len(parsed) >= 2 and isinstance(parsed[1], dict):
+            _from_payload(parsed[1])
+            break
+        if isinstance(parsed, dict):
+            _from_payload(parsed)
+            break
+    if out["session"]:
+        return out
+
+    # تلاش ۲: regex (متن DevTools، کوتیشن تکی، خط‌های شماره‌دار و...)
+    m = re.search(r'sessionToken["\']?\s*[:=]\s*["\']?([A-Za-z0-9_\-\.]{8,})', raw)
+    if m:
+        out["session"], out["dialect"] = m.group(1), "token"
+    else:
+        m = re.search(r'(?<![A-Za-z])["\']?session["\']?\s*[:=]\s*["\']?([A-Za-z0-9_\-\.]{8,})', raw)
+        if m:
+            out["session"], out["dialect"] = m.group(1), "session"
+    m = re.search(r'["\']?uid["\']?\s*[:=]\s*["\']?(\d{3,})', raw)
+    if m:
+        try:
+            out["uid"] = int(m.group(1))
+        except Exception:
+            pass
+    m = re.search(r'["\']?lang["\']?\s*[:=]\s*["\']([a-z]{2})["\']', raw)
+    if m:
+        out["lang"] = m.group(1)
+    m = re.search(r'["\']?currentUrl["\']?\s*[:=]\s*["\']([^"\']+)["\']', raw)
+    if m:
+        out["current_url"] = m.group(1)
+    m = re.search(r'["\']?isDemo["\']?\s*[:=]\s*(\d)', raw)
+    if m:
+        out["is_demo_hint"] = m.group(1) == "1"
+    m = re.search(r'["\']?platform["\']?\s*[:=]\s*["\']?(\d)', raw)
+    if m:
+        try:
+            out["platform"] = int(m.group(1))
+        except Exception:
+            pass
+    if out["session"]:
+        return out
+
+    # تلاش ۳: توکن تنها (حالت قدیمی SSID/UID جدا)
+    bare = raw.strip().strip('"').strip("'")
+    if re.fullmatch(r"[A-Za-z0-9_\-\.]{16,}", bare or ""):
+        out["session"], out["dialect"] = bare, "session"
+    return out
+
+
+
 
 class PocketClient:
-    def __init__(self, ssid: str = "", uid: int = 0, is_demo: bool = True, assets=None):
+    def __init__(self, ssid: str = "", uid: int = 0, is_demo: bool = True, assets=None,
+                 dialect: str = "session", lang: str = "en", auth_url: str = ""):
         self.ssid = ssid or ""
+        d = str(dialect or "session").lower()
+        # دو سبک auth: 'token' = فریم فعلی p.finance با sessionToken (پاسخ auth/success)
+        #               'session' = فریم قدیمی pocketoption.com با session (پاسخ successauth)
+        self.dialect = "token" if d in ("token", "sessiontoken", "session_token", "pf", "p.finance") else "session"
+        self.lang = (lang or "en") if isinstance(lang, str) else "en"
+        self.auth_url = auth_url or ""
         try:
             self.uid = int(uid or 0)
         except Exception:
@@ -50,6 +191,8 @@ class PocketClient:
         self._history_requested: set[tuple[str, int]] = set()
         self._subscribed: set[tuple[str, int]] = set()
         self._catalog_cache: list[dict] = []
+        self._disconnected = False
+        self._ping_task = None
 
     # ---------- ابزارهای داخلی ----------
     @staticmethod
@@ -83,24 +226,75 @@ class PocketClient:
             bal = decimal.Decimal(str(getattr(ev, "balance")))
             self._balances[is_demo] = bal
             self._balance_times[is_demo] = time.time()
+            # رسیدن بالانس یعنی سرور ما را احراز‌شده می‌داند (اثبات جایگزین auth)
+            self._authorized = True
+            try:
+                if self._client:
+                    self._client.authorized_event.set()
+            except Exception:
+                pass
             log.info("balance event: is_demo=%s balance=%s", is_demo, bal)
         except Exception:
             log.exception("balance event parse failed")
 
     # ---------- اتصال ----------
+    async def _ping_loop(self):
+        """Heartbeat مثل default_init (emit.ps هر ۵۰ ثانیه) برای مسیر sessionToken."""
+        try:
+            while self.connected and self._client and not self._disconnected:
+                await self._client.emit.ps()
+                await asyncio.sleep(50)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
     async def connect(self, timeout: float = 15) -> bool:
         if self.simulation:
             self.connected = True
             self._authorized = True
             log.info("Simulation mode (no SSID) — no real trades will be placed")
             return True
+        self._disconnected = False
+        self._authorized = False
         try:
+            _patch_fix_types()
             from pocket_option import PocketOptionClient
             from pocket_option.constants import Regions
-            from pocket_option.contrib.default_init import default_init
             from pocket_option.models import AuthorizationData
 
             client = PocketOptionClient(logger=True)
+            self._client = client
+
+            # هندلرهای خام تأیید auth برای هر دو سبک — قبل از connect ثبت می‌شوند.
+            # سبک فعلی p.finance: پاسخ "auth/success" | سبک قدیمی: "successauth"
+            async def _auth_ok(ev=None):
+                self._authorized = True
+                try:
+                    client.authorized_event.set()
+                except Exception:
+                    pass
+                log.info("auth success event received (dialect=%s)", self.dialect)
+
+            async def _auth_fail(ev=None):
+                log.warning("auth FAIL event from server (dialect=%s): %r", self.dialect, str(ev)[:120])
+
+            async def _on_disc(ev=None):
+                self._disconnected = True
+
+            client.add_on("auth/success", _auth_ok)
+            client.add_on("successauth", _auth_ok)
+            client.add_on("auth/fail", _auth_fail)
+            try:
+                client.add_on("disconnect", _on_disc)
+            except Exception:
+                pass
+
+            # کش بالانس (قبل از اتصال ثبت می‌شود تا هیچ رویدادی جا نیفتد)
+            try:
+                client.on.balance_success_update(self._handle_balance_event)
+            except Exception:
+                log.warning("ثبت هندلر بالانس ناموفق بود", exc_info=True)
 
             sub_assets = []
             for name in (self.assets or []):
@@ -109,43 +303,86 @@ class PocketClient:
                 except Exception:
                     log.warning("asset نامعتبر و رد شد: %s", name)
 
-            default_init(
-                client,
-                authorization=AuthorizationData.model_validate({
-                    "session": self.ssid,
-                    "isDemo": 1 if self.is_demo else 0,
-                    "uid": int(self.uid),
-                    "platform": 2,
-                    "isFastHistory": True,
-                    "isOptimized": True,
-                }),
-                sub_assets=sub_assets,
-                sub_period=60,
-            )
-            self._client = client
+            if self.dialect == "token":
+                # سبک فعلی p.finance: payload با sessionToken + currentUrl + isChart
+                from pocket_option.contrib.assets import MemoryAssetsStorage
+                from pocket_option.contrib.candles import MemoryCandleStorage
+                from pocket_option.contrib.deals import MemoryDealsStorage
 
-            # کش بالانس (قبل از اتصال ثبت می‌شود تا هیچ رویدادی جا نیفتد)
-            try:
-                client.on.balance_success_update(self._handle_balance_event)
-            except Exception:
-                log.warning("ثبت هندلر بالانس ناموفق بود", exc_info=True)
+                MemoryCandleStorage(client)
+                MemoryDealsStorage(client)
+                MemoryAssetsStorage(client)
+
+                payload = {
+                    "sessionToken": self.ssid,
+                    "uid": str(int(self.uid)),
+                    "lang": self.lang or "en",
+                    "currentUrl": self.auth_url or (
+                        "cabinet/demo-quick-high-low" if self.is_demo
+                        else "cabinet/quick-high-low"),
+                    "isChart": 1,
+                }
+
+                async def _send_auth(ev=None):
+                    await client.send("auth", payload)
+
+                client.add_on("connect", _send_auth)
+            else:
+                from pocket_option.contrib.default_init import default_init
+
+                default_init(
+                    client,
+                    authorization=AuthorizationData.model_validate({
+                        "session": self.ssid,
+                        "isDemo": 1 if self.is_demo else 0,
+                        "uid": int(self.uid),
+                        "platform": 2,
+                        "isFastHistory": True,
+                        "isOptimized": True,
+                    }),
+                    sub_assets=sub_assets,
+                    sub_period=60,
+                )
 
             region = Regions.DEMO if self.is_demo else getattr(Regions, "REAL", Regions.EUROPA)
-            # wait_timeout بزرگ: connect باید واقعاً namespace را وصل کند
             await client.connect(region, wait_timeout=timeout)
-            # مهم: صبر برای successauth — بدون این، هر emit خطای
-            # "/ is not a connected namespace" می‌دهد
-            await client.wait_for_authorization(timeout=timeout)
+
+            # صبر برای تأیید؛ اگر سرور وسط کار بست، سریع fail می‌شویم
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                if self._authorized or self._ready():
+                    break
+                if self._disconnected:
+                    break
+                await asyncio.sleep(0.2)
+            if not (self._authorized or self._ready()):
+                raise TimeoutError("authorization_timeout")
+
             self._authorized = True
             self.connected = True
             for _a in sub_assets:
                 self._subscribed.add((str(getattr(_a, "value", _a)), 60))
-            log.info("Connected + authorized to Pocket Option (demo=%s, region=%s)", self.is_demo, region)
+            if self.dialect == "token":
+                from pocket_option.models import ChangeAssetRequest
+
+                for _a in sub_assets:
+                    try:
+                        await client.emit.subscribe_to_asset(_a)
+                        await client.emit.change_asset(
+                            ChangeAssetRequest(asset=_a, period=60))
+                    except Exception:
+                        pass
+                self._ping_task = asyncio.create_task(self._ping_loop())
+            log.info("Connected + authorized to Pocket Option (demo=%s, region=%s, dialect=%s)",
+                     self.is_demo, region, self.dialect)
             await asyncio.sleep(1)  # فرصت برای اشتراک ارزها/history اولیه
             return True
         except Exception as e:
-            if "authorization_timeout" in str(e):
-                log.warning("Pocket Option authorization timeout — SSID احتمالاً اشتباه/منقضی است (طول SSID=%s)", len(self.ssid))
+            if "authorization_timeout" in str(e) or isinstance(e, TimeoutError):
+                log.warning(
+                    "Pocket Option authorization timeout — توکن کهنه/ردشده است "
+                    "(dialect=%s, طول=%s, سرور قطع کرد=%s)",
+                    self.dialect, len(self.ssid), self._disconnected)
             else:
                 log.exception("Pocket Option connect/authorize failed: %s", e)
             self.connected = False
@@ -153,6 +390,9 @@ class PocketClient:
             return False
 
     async def disconnect(self):
+        if self._ping_task:
+            self._ping_task.cancel()
+            self._ping_task = None
         if self._client:
             try:
                 await self._client.disconnect()
@@ -190,20 +430,21 @@ class PocketClient:
         return "نامشخص (رویداد بالانس نیامد — SSID منقضی است یا این سشن روی این سرور مجاز نیست)"
 
     @classmethod
-    async def fetch_all_balances(cls, ssid: str, uid: int) -> dict:
-        """بالانس دمو و واقعی را موازی می‌خواند تا دکمه‌ی بالانس قفل نکند."""
-        async def fetch_one(demo: bool, label: str):
-            client = cls(ssid, uid, demo, assets=[])
+    async def fetch_all_balances(cls, ssid: str, uid: int, dialect: str = "session",
+                                 lang: str = "en", auth_url: str = "", timeout: float = 12) -> dict:
+        """بالانس دمو و واقعی — ترتیبی می‌خواند (دو اتصال همزمان با یک توکن ممکن است همدیگر را قطع کنند)."""
+        out: dict[str, str] = {}
+        for demo, label in ((True, "demo"), (False, "real")):
+            client = cls(ssid, uid, demo, assets=[], dialect=dialect, lang=lang, auth_url=auth_url)
             try:
-                ok = await client.connect(timeout=12)
-                return label, (await client.get_balance(timeout=8) if ok else "خطا در اتصال/احراز هویت")
+                ok = await client.connect(timeout=timeout)
+                out[label] = await client.get_balance(timeout=8) if ok else "خطا در اتصال/احراز هویت"
             except Exception as e:
-                return label, f"خطا: {e}"
+                out[label] = f"خطا: {e}"
             finally:
                 await client.disconnect()
-
-        pairs = await asyncio.gather(fetch_one(True, "demo"), fetch_one(False, "real"))
-        return dict(pairs)
+            await asyncio.sleep(1)
+        return out
 
     # ---------- کندل ----------
     async def _read_candles(self, asset_enum, timeframe: int, count: int) -> list[dict]:
@@ -252,10 +493,10 @@ class PocketClient:
 
     async def get_asset_catalog(self, timeout: float = 6) -> list[dict]:
         """کاتالوگ ارزها از صرافی: نام، payout، فعال بودن (از client.assets)."""
-        if self.simulation or not self._client or not self._ready():
-            return []
         if self._catalog_cache:
             return list(self._catalog_cache)
+        if self.simulation or not self._client or not self._ready():
+            return []
         storage = getattr(self._client, "assets", None)
         if storage is None or not hasattr(storage, "get_assets"):
             return []
@@ -284,16 +525,24 @@ class PocketClient:
                 return []
             await asyncio.sleep(0.25)
 
-    async def get_scan_universe(self) -> tuple[list[str], dict]:
-        """همه‌ی ارزهای فعال، مرتب‌شده بر اساس payout نزولی + نگاشت payout."""
+    async def get_scan_universe(self, min_payout: int = 0) -> tuple[list[str], dict]:
+        """ارزهای فعال با payout حداقل min_payout (مثلاً ۹۰ یعنی فقط +90% و بالاتر)،
+        مرتب‌شده بر اساس payout نزولی + نگاشت payout.
+        اگر هیچ ارزی به آن حد نرسد، ۲۰ ارز برتر payout برمی‌گردد تا ربات بیکار نماند."""
         if self.simulation:
             return list(DEFAULT_ASSETS), {}
         catalog = await self.get_asset_catalog()
         payout_map = {c["asset"]: c["payout"] for c in catalog}
-        active = [c["asset"] for c in sorted(
-            (c for c in catalog if c["active"]), key=lambda x: x["payout"], reverse=True)]
-        if active:
-            return active, payout_map
+        active_sorted = sorted(
+            (c for c in catalog if c["active"]), key=lambda x: x["payout"], reverse=True)
+        if active_sorted:
+            if min_payout and int(min_payout) > 0:
+                filtered = [c["asset"] for c in active_sorted if c["payout"] >= int(min_payout)]
+                if filtered:
+                    return filtered, payout_map
+                log.warning("هیچ ارزی payout>=%s نداشت — ۲۰ ارز برتر payout استفاده می‌شود", min_payout)
+                return [c["asset"] for c in active_sorted[:20]], payout_map
+            return [c["asset"] for c in active_sorted], payout_map
         try:
             from pocket_option.models import Asset
 
@@ -302,10 +551,12 @@ class PocketClient:
             return list(DEFAULT_ASSETS), payout_map
 
     async def scan_assets(self, assets=None, timeframe: int = 60, count: int = 60,
-                          min_confidence: int = 62, concurrency: int = 6) -> list[dict]:
-        """اسکن خودکار ارزها و رتبه‌بندی بر اساس اطمینان، بعد payout."""
+                          min_confidence: int = 62, concurrency: int = 6,
+                          min_payout: int = 0) -> list[dict]:
+        """اسکن خودکار ارزها و رتبه‌بندی بر اساس اطمینان، بعد payout.
+        با min_payout فقط ارزهای با درصد سود حداقل آن بررسی می‌شوند."""
         if assets is None:
-            universe, payout_map = await self.get_scan_universe()
+            universe, payout_map = await self.get_scan_universe(min_payout=min_payout)
         else:
             universe, payout_map = list(assets), {}
         sem = asyncio.Semaphore(max(1, int(concurrency)))

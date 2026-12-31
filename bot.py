@@ -15,7 +15,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 
 import storage
 from analysis import analyze
-from pocket_client import PocketClient
+from pocket_client import PocketClient, parse_auth_frame
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -23,6 +23,30 @@ log = logging.getLogger("bot")
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 tasks: dict[int, asyncio.Task] = {}
+
+
+def _make_client(u: dict, assets=None) -> PocketClient:
+    return PocketClient(u.get("ssid", "") or "", u.get("uid", 0) or 0,
+                        bool(u["is_demo"]) if u.get("is_demo") is not None else True,
+                        assets=assets,
+                        dialect=u.get("auth_dialect") or "session",
+                        lang=u.get("auth_lang") or "en",
+                        auth_url=u.get("auth_url") or "")
+
+
+def _save_parsed_account(chat_id: int, parsed: dict):
+    storage.update_user(chat_id, ssid=parsed["session"], uid=int(parsed["uid"]),
+                        auth_dialect=parsed.get("dialect") or "session",
+                        auth_lang=parsed.get("lang") or "en",
+                        auth_url=parsed.get("current_url") or "")
+
+
+def _saved_reply(parsed: dict) -> str:
+    dlabel = "جدید (sessionToken)" if parsed.get("dialect") == "token" else "قدیمی (session)"
+    return (f"✅ اکانت ذخیره شد!\n"
+            f"UID: {parsed['uid']} | نوع اتصال: {dlabel} | طول توکن: {len(parsed['session'])}\n"
+            "حالا دکمه «💰 بالانس» را بزن تا اتصال تست شود.\n"
+            "⚠️ اگر پیامت حاوی توکن بود، پاکش کن — توکن را با کسی به اشتراک نگذار.")
 
 # ---------- منو ----------
 def main_menu(user: dict) -> InlineKeyboardMarkup:
@@ -35,7 +59,7 @@ def main_menu(user: dict) -> InlineKeyboardMarkup:
          InlineKeyboardButton("📈 آمار به تفکیک ارز", callback_data="stats_asset")],
         [InlineKeyboardButton("📜 آخرین تریدها", callback_data="history"),
          InlineKeyboardButton("💰 بالانس", callback_data="balance")],
-        [InlineKeyboardButton("🔍 اسکن خودکار همه ارزها", callback_data="scan_now"),
+        [InlineKeyboardButton("🔍 اسکن ارزهای payout بالا", callback_data="scan_now"),
          InlineKeyboardButton("➕ اضافه کردن اکانت (SSID)", callback_data="add_account")],
         [InlineKeyboardButton("⚙️ تنظیمات", callback_data="settings")],
     ]
@@ -49,7 +73,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "👋 سلام! ربات ترید Pocket Option آماده است.\n\n"
         f"حالت فعلی: «{mode}» (پیش‌فرض همیشه دمو است)\n"
         f"مبلغ هر ترید: {u['amount']}$ | مدت: {u['duration']} ثانیه\n"
-        f"حالت انتخاب ارز: خودکار — همه ارزهای فعال (بهترین درصد اول)\n\n"
+        f"حالت انتخاب ارز: خودکار — فقط payout بالا (پیش‌فرض ≥۹۰٪، قابل تغییر در ⚙️ تنظیمات)\n\n"
         "⚠️ اول حتماً در دمو تست کن. هیچ رباتی سود تضمینی ندارد.\n"
         "برای اتصال واقعی، از دکمه «اضافه کردن اکانت» SSID را وارد کن.",
         reply_markup=main_menu(u))
@@ -63,13 +87,18 @@ async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ---------- حلقه ترید خودکار ----------
 async def trade_loop(chat_id: int, app):
     user = storage.get_user(chat_id)
-    client = PocketClient(user["ssid"], user["uid"], bool(user["is_demo"]), assets=None)
+    client = _make_client(user, assets=None)
     ok = await client.connect()
     mode = "demo" if user["is_demo"] else "real"
+    if client.simulation:
+        conn_txt = "⚠️ شبیه‌سازی — SSID/UID وارد نشده"
+    elif ok:
+        conn_txt = "✅ اتصال به Pocket Option برقرار است"
+    else:
+        conn_txt = "❌ اتصال برقرار نشد — توکن کهنه/ردشده است؛ فریم auth تازه بفرست"
     await app.bot.send_message(chat_id,
-        f"🤖 ترید خودکار شروع شد — حالت {'دمو' if user['is_demo'] else 'واقعی'}"
-        f"{' (شبیه‌سازی، بدون SSID)' if client.simulation else ''}\n"
-        f"اتصال: {'✅' if ok else '❌ ناموفق — تریدها شبیه‌سازی می‌شوند'}")
+        f"🤖 ترید خودکار شروع شد — حالت {'دمو' if user['is_demo'] else 'واقعی'}\n"
+        f"اتصال: {conn_txt}")
     try:
         while True:
             user = storage.get_user(chat_id)
@@ -82,7 +111,8 @@ async def trade_loop(chat_id: int, app):
                 break
             # اسکن خودکار همه ارزهای فعال و انتخاب بهترین سیگنال (اطمینان، بعد payout)
             results = await client.scan_assets(timeframe=60, count=60,
-                                               min_confidence=user["min_confidence"])
+                                               min_confidence=user["min_confidence"],
+                                               min_payout=int(user.get("min_payout", 90) or 0))
             user = storage.get_user(chat_id)
             if not user["auto_trade"]:
                 break
@@ -209,22 +239,25 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_edit(q, txt, reply_markup=main_menu(u))
 
     elif d == "scan_now":
-        await safe_edit(q, "🔍 در حال اسکن خودکار همه ارزهای فعال... ممکن است کمی طول بکشد.")
+        await safe_edit(q, "🔍 در حال اسکن ارزهای با payout بالا... ممکن است کمی طول بکشد.")
         mode_label = "🟢 دمو" if u["is_demo"] else "🔴 واقعی"
-        client = PocketClient(u["ssid"], u["uid"], bool(u["is_demo"]), assets=None)
+        min_pay = int(u.get("min_payout", 90) or 0)
+        client = _make_client(u, assets=None)
         ok = await client.connect()
         if client.simulation:
             conn = "⚠️ شبیه‌سازی — SSID/UID متصل نیست (کندل‌ها مصنوعی‌اند)"
         elif ok:
             conn = "✅ اتصال به Pocket Option برقرار است"
         else:
-            conn = "❌ اتصال برقرار نشد (SSID منقضی یا UID اشتباه)"
+            conn = "❌ اتصال برقرار نشد (توکن کهنه/ردشده — فریم auth تازه بفرست)"
         results = []
         if ok:
             results = await client.scan_assets(timeframe=60, count=60,
-                                               min_confidence=u["min_confidence"])
+                                               min_confidence=u["min_confidence"],
+                                               min_payout=min_pay)
         await client.disconnect()
-        lines = [f"🔍 اسکن خودکار همه ارزها — حالت {mode_label}", conn,
+        lines = [f"🔍 اسکن خودکار — حالت {mode_label}", conn,
+                 f"فیلتر payout: {('≥' + str(min_pay) + '٪') if min_pay else 'همه ارزها'}",
                  f"ارز بررسی‌شده: {len(results)}", ""]
         candidates = [r for r in results if r.get("signal")]
         shown = candidates[:10] if candidates else results[:5]
@@ -250,7 +283,11 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_edit(q, "💰 در حال دریافت بالانس دمو و واقعی از Pocket Option... چند ثانیه صبر کن.")
         try:
             balances = await asyncio.wait_for(
-                PocketClient.fetch_all_balances(u["ssid"], u["uid"]), timeout=30)
+                PocketClient.fetch_all_balances(
+                    u["ssid"], u["uid"],
+                    dialect=u.get("auth_dialect") or "session",
+                    lang=u.get("auth_lang") or "en",
+                    auth_url=u.get("auth_url") or ""), timeout=30)
         except asyncio.TimeoutError:
             await safe_edit(q,
                 "💰 بالانس‌ها\n\n"
@@ -259,37 +296,57 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "دوباره دکمه بالانس را بزن؛ اگر باز هم طول کشید، SSID تازه بگیر و وارد کن.",
                 reply_markup=main_menu(storage.get_user(chat_id)))
             return
+        _ok = any(str(balances.get(k, ""))[:1].isdigit() for k in ("demo", "real"))
+        conn_line = ("✅ اتصال برقرار شد" if _ok else
+                     "❌ احراز هویت نشد — توکن کهنه/ردشده است؛ فریم auth تازه بفرست")
         await safe_edit(q,
             "💰 بالانس‌ها\n\n"
             f"🟢 دمو: {balances.get('demo')}\n"
             f"🔴 واقعی: {balances.get('real')}\n\n"
             f"حالت فعلی ربات: {mode_label}\n"
-            "اتصال: ✅ SSID + UID ثبت شده و احراز هویت انجام شد",
+            f"اتصال: {conn_line}",
             reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d == "add_account":
         ctx.user_data["step"] = "ssid"
-        await safe_edit(q, 
+        await safe_edit(q,
             "➕ اضافه کردن اکانت Pocket Option\n\n"
-            "SSID و UID را از مرورگر بردار (راهنما در README):\n"
-            "1) در مرورگر وارد pocketoption.com شو و اکانت دمو را انتخاب کن\n"
-            "2) F12 -> Application -> Cookies -> pocketoption.com -> مقدار ssid\n"
-            "3) UID را از پیام auth در تب Network (WS) بردار\n"
-            "مقدار sessionToken را کامل کپی کن (معمولاً ۳۲ کاراکتر)؛ SSID کوتاه یعنی اشتباه برداشتی.\n\n"
-            "حالا SSID را بفرست (یا /cancel):")
+            "ساده‌ترین راه: کل پیام auth مرورگر را اینجا پیست کن. ربات خودش "
+            "SSID و UID را از آن درمی‌آورد — لازم نیست جدا جدا بفرستی:\n\n"
+            "1) در مرورگر وارد حساب شو و صفحه ترید را باز کن:\n"
+            "   دمو: p.finance/.../cabinet/demo-quick-high-low\n"
+            "   واقعی: p.finance/.../cabinet/quick-high-low\n"
+            "2) F12 -> Network -> WS -> روی اتصال demo-api-eu (دمو) یا api-eu (واقعی) کلیک کن\n"
+            "3) تب Messages -> پیام خروجی 42[\"auth\",{...}] را کامل کپی کن\n"
+            "4) همینجا پیستش کن و بفرست ✅\n\n"
+            "راه قدیمی هم هست: فقط توکن (session/sessionToken) را بفرست، بعد UID را جدا می‌پرسد.\n"
+            "⚠️ توکن را هیچ‌جا (حتی اینجا در چت با من) نفرست؛ فقط داخل ربات. بعد از لاگ‌اوت هم باطل می‌شود.\n\n"
+            "حالا فریم auth را بفرست (یا /cancel):")
 
     elif d == "settings":
+        pay_now = int(u.get("min_payout", 90) or 0)
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("مبلغ +0.5$", callback_data="amt_up"),
              InlineKeyboardButton("مبلغ -0.5$", callback_data="amt_down")],
             [InlineKeyboardButton("مدت 30s", callback_data="dur_30"),
              InlineKeyboardButton("مدت 60s", callback_data="dur_60"),
              InlineKeyboardButton("مدت 120s", callback_data="dur_120")],
+            [InlineKeyboardButton("payout ≥90٪", callback_data="pay_90"),
+             InlineKeyboardButton("≥85٪", callback_data="pay_85"),
+             InlineKeyboardButton("≥80٪", callback_data="pay_80"),
+             InlineKeyboardButton("همه ارزها", callback_data="pay_0")],
             [InlineKeyboardButton("🔙 منو", callback_data="back")],
         ])
-        await safe_edit(q, 
+        await safe_edit(q,
             f"⚙️ مبلغ: {u['amount']}$ | مدت: {u['duration']}s | حد ضرر روزانه: {u['daily_loss_limit']}$\n"
-            f"حد نصاب اطمینان: {u['min_confidence']}٪", reply_markup=kb)
+            f"حد نصاب اطمینان: {u['min_confidence']}٪\n"
+            f"حداقل payout برای اسکن/ترید: {('≥' + str(pay_now) + '٪') if pay_now else 'همه ارزها'}",
+            reply_markup=kb)
+
+    elif d.startswith("pay_"):
+        storage.update_user(chat_id, min_payout=int(d.split("_")[1]))
+        await safe_edit(q, "✅ فیلتر payout به‌روز شد. اسکن بعدی فقط ارزهای بالاتر از این درصد را بررسی می‌کند.",
+                        reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d.startswith("amt_"):
         delta = 0.5 if d == "amt_up" else -0.5
@@ -325,16 +382,31 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if step == "ssid":
-        ssid_val = text.strip().strip('"').strip("'")
-        if len(ssid_val) < 24:
-            await update.message.reply_text(
-                f"⚠️ این SSID فقط {len(ssid_val)} کاراکتر است و احتمالاً اشتباه برداشته شده!\n"
-                "مقدار کامل sessionToken را از پیام 42[\"auth\",{...}] در Network -> WS کپی کن "
-                "(معمولاً ۳۲ کاراکتر) و دوباره بفرست. برای انصراف: /cancel")
+        parsed = parse_auth_frame(text)
+        if parsed.get("session") and parsed.get("uid"):
+            _save_parsed_account(chat_id, parsed)
+            ctx.user_data["step"] = None
+            ctx.user_data.pop("ssid", None)
+            await update.message.reply_text(_saved_reply(parsed),
+                                            reply_markup=main_menu(storage.get_user(chat_id)))
             return
-        ctx.user_data["ssid"] = ssid_val
-        ctx.user_data["step"] = "uid"
-        await update.message.reply_text("حالا UID عددی حسابت را بفرست (از پیام auth در Network -> WS):")
+        if parsed.get("session"):
+            if len(parsed["session"]) < 24:
+                await update.message.reply_text(
+                    f"⚠️ این توکن فقط {len(parsed['session'])} کاراکتر است و احتمالاً اشتباه برداشته شده!\n"
+                    "کل پیام 42[\"auth\",{...}] را از Network -> WS -> Messages کپی کن و بفرست "
+                    "(توکن معمولاً ۳۲ کاراکتر است). برای انصراف: /cancel")
+                return
+            ctx.user_data["ssid"] = parsed["session"]
+            ctx.user_data["dialect"] = parsed.get("dialect") or "session"
+            ctx.user_data["lang"] = parsed.get("lang") or "en"
+            ctx.user_data["auth_url"] = parsed.get("current_url") or ""
+            ctx.user_data["step"] = "uid"
+            await update.message.reply_text("توکن را گرفتم ✅ حالا UID عددی حسابت را بفرست:")
+            return
+        await update.message.reply_text(
+            "⚠️ این را نفهمیدم. یا کل فریم auth را بفرست (42[\"auth\",{...}]) "
+            "یا توکن کامل (معمولاً ۳۲ کاراکتر). برای انصراف: /cancel")
         return
 
     if step == "uid":
@@ -343,7 +415,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await update.message.reply_text("UID باید عدد باشد. دوباره بفرست یا /cancel")
             return
-        storage.update_user(chat_id, ssid=ctx.user_data.get("ssid", ""), uid=uid)
+        storage.update_user(chat_id, ssid=ctx.user_data.get("ssid", ""), uid=uid,
+                            auth_dialect=ctx.user_data.get("dialect") or "session",
+                            auth_lang=ctx.user_data.get("lang") or "en",
+                            auth_url=ctx.user_data.get("auth_url") or "")
         ctx.user_data["step"] = None
         await update.message.reply_text(
             "✅ اکانت ذخیره شد. اول با حالت دمو تست کن.\n"
@@ -360,6 +435,14 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:
             await update.message.reply_text("❌ تأیید نشد — در حالت دمو ماندی.",
                                             reply_markup=main_menu(storage.get_user(chat_id)))
+        return
+
+    # پیست مستقیم فریم auth (بدون زدن دکمه) هم قبول است
+    parsed = parse_auth_frame(text)
+    if parsed.get("session") and parsed.get("uid"):
+        _save_parsed_account(chat_id, parsed)
+        await update.message.reply_text(_saved_reply(parsed),
+                                        reply_markup=main_menu(storage.get_user(chat_id)))
         return
 
     # متن بدون step -> نمایش منو
