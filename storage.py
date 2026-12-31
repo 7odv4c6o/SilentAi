@@ -90,6 +90,13 @@ def close_trade(trade_id: int, result: str, profit: float):
         c.commit()
 
 
+def delete_trade(trade_id: int):
+    """حذف رکورد تریدی که اصلاً ثبت نشده (خطای ارسال به صرافی) تا آمار خراب نشود."""
+    with _lock, _conn() as c:
+        c.execute("DELETE FROM trades WHERE id=?", (trade_id,))
+        c.commit()
+
+
 def stats(chat_id: int, mode: str | None = None) -> dict:
     q = "SELECT * FROM trades WHERE chat_id=? AND result IN ('win','loss')"
     args = [chat_id]

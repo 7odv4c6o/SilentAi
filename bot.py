@@ -199,7 +199,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif d == "scan_now":
         await safe_edit(q, "🔍 در حال تحلیل بازار و بررسی اتصال... چند لحظه صبر کن.")
         mode_label = "🟢 دمو" if u["is_demo"] else "🔴 واقعی"
-        client = PocketClient(u["ssid"], u["uid"], bool(u["is_demo"]))
+        client = PocketClient(u["ssid"], u["uid"], bool(u["is_demo"]), assets=u["assets_list"])
         ok = await client.connect()
         if client.simulation:
             conn = "⚠️ شبیه‌سازی — SSID/UID متصل نیست (کندل‌ها مصنوعی‌اند)"
@@ -220,34 +220,23 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_edit(q, "\n".join(lines), reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d == "balance":
-        mode_label = "🟢 حساب دمو" if u["is_demo"] else "🔴 حساب واقعی"
+        mode_label = "🟢 دمو" if u["is_demo"] else "🔴 واقعی"
         if not u["ssid"] or not u["uid"]:
             await safe_edit(q,
-                f"💰 بالانس — {mode_label}\n\n"
+                "💰 بالانس‌ها\n\n"
                 "⚠️ اکانتی متصل نیست!\n"
                 "دکمه «➕ اضافه کردن اکانت (SSID)» را بزن و SSID و UID را وارد کن.",
                 reply_markup=main_menu(u))
             return
-        client = PocketClient(u["ssid"], u["uid"], bool(u["is_demo"]))
-        ok = await client.connect()
-        bal = await client.get_balance()
-        await client.disconnect()
-        if client.simulation or not ok:
-            await safe_edit(q,
-                f"💰 بالانس — {mode_label}\n\n"
-                "⚠️ اتصال به Pocket Option برقرار نشد (حالت شبیه‌سازی)\n"
-                f"SSID ذخیره‌شده: {'✅' if u['ssid'] else '❌'} | UID: {u['uid'] or '❌'}\n\n"
-                "احتمال‌ها:\n"
-                "• SSID منقضی شده (لاگ‌اوت/لاگین کن و دوباره بگیر)\n"
-                "• کتابخانه pocket-option نصب نیست\n"
-                "• UID اشتباه است",
-                reply_markup=main_menu(u))
-        else:
-            await safe_edit(q,
-                f"💰 بالانس — {mode_label}\n\n"
-                f"موجودی: {bal}\n"
-                f"اتصال: ✅ برقرار (SSID + UID ثبت شده)",
-                reply_markup=main_menu(u))
+        await safe_edit(q, "💰 در حال دریافت بالانس دمو و واقعی از Pocket Option... چند ثانیه صبر کن.")
+        balances = await PocketClient.fetch_all_balances(u["ssid"], u["uid"])
+        await safe_edit(q,
+            "💰 بالانس‌ها\n\n"
+            f"🟢 دمو: {balances.get('demo')}\n"
+            f"🔴 واقعی: {balances.get('real')}\n\n"
+            f"حالت فعلی ربات: {mode_label}\n"
+            "اتصال: ✅ SSID + UID ثبت شده و احراز هویت انجام شد",
+            reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d == "add_account":
         ctx.user_data["step"] = "ssid"
@@ -290,6 +279,20 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     step = ctx.user_data.get("step")
     chat_id = update.effective_chat.id
     text = update.message.text.strip()
+
+    if text == "CONFIRM_REAL":
+        u = storage.get_user(chat_id)
+        if u["is_demo"]:
+            await update.message.reply_text("الان در حالت دمو هستی؛ برای ترید واقعی اول از دکمه تغییر اکانت REAL را تأیید کن.",
+                                            reply_markup=main_menu(u))
+        elif chat_id in tasks and not tasks[chat_id].done():
+            await update.message.reply_text("ترید خودکار واقعی همین حالا در حال اجراست.", reply_markup=main_menu(u))
+        else:
+            storage.update_user(chat_id, auto_trade=1)
+            tasks[chat_id] = asyncio.create_task(trade_loop(chat_id, ctx.application))
+            await update.message.reply_text("🔴 ترید خودکار واقعی شروع شد. مراقب سرمایه‌ات باش!",
+                                            reply_markup=main_menu(storage.get_user(chat_id)))
+        return
 
     if step == "ssid":
         ctx.user_data["ssid"] = text

@@ -1,11 +1,13 @@
-"""بررسی کتابخانه Pocket Option — چه متد/صفتی برای بالانس دارد.
-اجرا:  python3 inspect_lib.py
+"""تست اتصال واقعی Pocket Option بدون ثبت ترید.
+اجرا روی سرور:  python3 inspect_lib.py
 SSID و UID از bot.db خوانده می‌شود (همان‌هایی که در ربات وارد کردی).
+خروجی مهم: authorized | بالانس دمو/واقعی | تعداد کندل واقعی هر ارز
 """
 import asyncio
 import sqlite3
 
-from pocket_client import PocketClient
+from analysis import analyze
+from pocket_client import DEFAULT_ASSETS, PocketClient
 
 
 def load_account():
@@ -23,33 +25,24 @@ async def main():
     if row is None:
         raise SystemExit("❌ هیچ اکانتی در bot.db نیست — اول SSID و UID را در ربات وارد کن")
 
-    print("chat_id:", row["chat_id"], "| uid:", row["uid"], "| is_demo:", row["is_demo"])
-    print("طول SSID:", len(row["ssid"] or ""))
+    print("chat_id:", row["chat_id"], "| uid:", row["uid"], "| طول SSID:", len(row["ssid"] or ""))
 
-    c = PocketClient(row["ssid"], row["uid"], bool(row["is_demo"]))
-    ok = await c.connect()
-    print("connect() ->", ok, "| simulation:", c.simulation)
-    cl = c._client
-    if cl is None:
-        raise SystemExit("اتصال برقرار نشد — _client خالی است")
+    print("\n--- خواندن بالانس دمو + واقعی ---")
+    balances = await PocketClient.fetch_all_balances(row["ssid"], row["uid"])
+    print("demo :", balances.get("demo"))
+    print("real :", balances.get("real"))
 
-    print("\nنوع کلاینت:", type(cl).__module__ + "." + type(cl).__name__)
-
-    bal_attrs = [a for a in dir(cl) if "bal" in a.lower()]
-    print("صفت‌های مرتبط با بالانس:", bal_attrs)
-    for a in bal_attrs:
-        try:
-            print(f"  {a} =", repr(getattr(cl, a)))
-        except Exception as e:
-            print(f"  {a} = <خطا: {e}>")
-
-    print("\n--- نتیجه‌ی get_balance ما ---")
-    print(await c.get_balance())
-
-    print("\n--- متدهای عمومی کلاینت (برای عیب‌یابی) ---")
-    print([a for a in dir(cl) if not a.startswith("_")][:60])
-
-    await c.disconnect()
+    print("\n--- تست کندل واقعی (حالت دمو، بدون ترید) ---")
+    client = PocketClient(row["ssid"], row["uid"], True, assets=DEFAULT_ASSETS)
+    ok = await client.connect()
+    print("connect:", ok, "| simulation:", client.simulation, "| ready:", client._ready())
+    if ok and not client.simulation:
+        for asset in DEFAULT_ASSETS:
+            candles = await client.get_candles(asset, 60, 60)
+            sig = analyze(candles) if candles else {"signal": None, "confidence": 0}
+            print(f"{asset}: {len(candles)} کندل واقعی | سیگنال={sig.get('signal')} اطمینان={sig.get('confidence')}%")
+    await client.disconnect()
+    print("\n✅ تست تمام شد — هیچ تریدی ثبت نشد.")
 
 
 if __name__ == "__main__":
