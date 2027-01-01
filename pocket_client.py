@@ -190,7 +190,7 @@ def _history_offset(count: int, timeframe: int) -> int:
 # و فقط پی‌لودهایی که واقعاً شکل سیگنال دارند (دارایی + جهت) پارسر می‌شوند.
 # اگر سرور روی این اتصال فریمی نفرستد، هیچ سیگنالی ساخته نمی‌شود (دروغ ممنوع).
 _SIG_ASSET_KEYS = ("asset", "symbol", "pair", "name", "asset_name", "currency")
-_SIG_DIR_KEYS = ("direction", "dir", "side", "type", "signal_type", "cmd", "action", "position", "trend")
+_SIG_DIR_KEYS = ("direction", "dir", "side", "type", "signal_type", "cmd", "command", "action", "position", "trend")
 
 
 def normalize_signal_asset(raw) -> str:
@@ -222,7 +222,14 @@ def _looks_like_signal(d, depth=0):
     return any(_looks_like_signal(v, depth + 1) for v in d.values() if isinstance(v, dict))
 
 
+_SIG_DEAL_KEYS = {"opentime", "closetime", "openprice", "closeprice", "percentprofit", "percentloss"}
+
+
 def _plain_signal_dict(d: dict):
+    _lk = {str(k).lower() for k in d.keys()}
+    # دیل‌های خودمان شکل سیگنال ندارند ولی asset+command دارند؛ اگر signalId/expiredAt ندارد، سیگنال نیست.
+    if len(_lk & _SIG_DEAL_KEYS) >= 3 and not (_lk & {"signalid", "expiredat", "expiry_time", "expiresat"}):
+        return None
     asset_raw = None
     for k in _SIG_ASSET_KEYS:
         if d.get(k):
@@ -234,7 +241,11 @@ def _plain_signal_dict(d: dict):
         if v is None:
             continue
         if isinstance(v, (int, float)) and not isinstance(v, bool):
-            if k in ("direction", "dir", "side") and int(v) == 1:
+            if k == "command" and int(v) == 0:
+                direction = "CALL"
+            elif k == "command" and int(v) == 1:
+                direction = "PUT"
+            elif k in ("direction", "dir", "side") and int(v) == 1:
                 direction = "CALL"
             elif k in ("direction", "dir", "side") and int(v) == 2:
                 direction = "PUT"
@@ -260,14 +271,14 @@ def _plain_signal_dict(d: dict):
                 return d.get(k)
         return None
 
-    duration = _sig_num(pick("duration", "deal_duration", "period", "seconds", "time_period", "expiry_period"))
+    duration = _sig_num(pick("duration", "deal_duration", "period", "seconds", "time_period", "expiry_period", "timeframe"))
     if duration is None:
         duration = _sig_num(pick("ttl", "remaining", "time_left"))
     if duration is not None:
         if duration > 10000:      # میلی‌ثانیه
             duration = duration / 1000.0
         duration = int(duration) if 5 <= int(duration) <= 3600 else None
-    expiry_ts = _sig_num(pick("expiry_time", "expiration_time", "expire_at", "expires_at", "end_time", "valid_until", "expiration"))
+    expiry_ts = _sig_num(pick("expiry_time", "expiration_time", "expire_at", "expires_at", "expiredAt", "expiresAt", "expirationTime", "end_time", "valid_until", "expiration"))
     if expiry_ts is not None:
         if expiry_ts > 1e12:
             expiry_ts = expiry_ts / 1000.0
@@ -284,38 +295,68 @@ def _plain_signal_dict(d: dict):
         "duration": duration,
         "expiry_ts": expiry_ts,
         "remaining": (int(remaining) if remaining is not None and 0 <= remaining <= 86400 else None),
-        "signal_id": (str(pick("id", "signal_id", "uuid", "key")) if pick("id", "signal_id", "uuid", "key") is not None else None),
+        "signal_id": (str(pick("id", "signal_id", "signalId", "uuid", "key", "requestId")) if pick("id", "signal_id", "signalId", "uuid", "key", "requestId") is not None else None),
         "source_event": None,
     }
 
 
 def parse_signal_payloads(payload) -> list:
-    """از هر پی‌لود سوکت، سیگنال‌های معتبر را استخراج می‌کند (حداکثر عمق ۳).
+    """از هر پی‌لود سوکت، سیگنال‌های معتبر را استخراج می‌کند (پیمایش بازگشتی، عمق ۶).
 
-    فریم‌های غیرسیگنال (کندل و...) سریع رد می‌شوند تا overhead ناچیز بماند.
+    روی خود دیکشنری، لیست‌های داخلش و تو در توی چندلایه هم می‌گردد تا
+    بسته‌هایی مثل {"data": {"signals": [...]}} هم پوشش داده شوند.
+    فریم‌های غیرسیگنال (کندل و...) خروجی خالی می‌دهند.
     """
     out = []
-    containers = payload if isinstance(payload, (list, tuple)) else [payload]
-    for item in containers:
-        if isinstance(item, dict):
-            if _looks_like_signal(item):
-                one = _plain_signal_dict(item)
-                if one:
+    seen_ids = set()
+
+    def _walk(node, depth=0):
+        if depth > 6:
+            return
+        if isinstance(node, dict):
+            one = _plain_signal_dict(node)
+            if one:
+                marker = (one["asset"], one["direction"], one.get("signal_id"), one.get("expiry_ts"), one.get("duration"))
+                if marker not in seen_ids:
+                    seen_ids.add(marker)
                     out.append(one)
-                for v in item.values():
-                    if isinstance(v, (list, tuple)):
-                        for sub in v:
-                            if isinstance(sub, dict) and _looks_like_signal(sub):
-                                got = _plain_signal_dict(sub)
-                                if got:
-                                    out.append(got)
-                    elif isinstance(v, dict) and _looks_like_signal(v):
-                        got = _plain_signal_dict(v)
-                        if got:
-                            out.append(got)
-        elif isinstance(item, (list, tuple)):
-            out.extend(parse_signal_payloads(item))
+            for v in node.values():
+                _walk(v, depth + 1)
+        elif isinstance(node, (list, tuple)):
+            # لیست‌های خیلی بزرگ فریم‌های نویزی‌اند؛ سیگنال واقعی کوچک است.
+            if len(node) > 300:
+                return
+            for it in node:
+                _walk(it, depth + 1)
+
+    _walk(payload)
     return out
+
+_SENSITIVE_KEYS = {"session", "sessiontoken", "ssid", "token", "password", "cookie", "authorization"}
+
+
+def _scrub_sample(node, depth=0):
+    if depth > 2:
+        return "..."
+    if isinstance(node, dict):
+        out = {}
+        for k, v in list(node.items())[:14]:
+            out[str(k)] = "***" if str(k).lower() in _SENSITIVE_KEYS else _scrub_sample(v, depth + 1)
+        return out
+    if isinstance(node, (list, tuple)):
+        return [_scrub_sample(v, depth + 1) for v in list(node)[:4]]
+    if isinstance(node, str) and len(node) > 120:
+        return node[:120] + "..."
+    return node
+
+
+def _frame_descriptor(event_name: str, data) -> str:
+    """شرح کوتاه و بی‌حساسیت یک فریم برای نمایش در پنل (نام رویداد + شکل پی‌لود)."""
+    try:
+        sample = json.dumps(_scrub_sample(data), ensure_ascii=False, default=str)
+    except Exception:
+        sample = repr(data)[:220]
+    return f"{event_name or '?'}: {sample[:220]}"
 
 
 class PocketClient:
@@ -352,6 +393,10 @@ class PocketClient:
         self._ping_task = None
         self.recent_signals: list[dict] = []
         self.signal_frames_seen = 0
+        self.frame_event_counts: dict[str, int] = {}
+        self.recent_frame_descs: list[str] = []
+        self.signals_parsed_count = 0
+        self.signals_subscribed = False
 
     def _install_signal_listener(self, client) -> None:
         """شنوندهٔ سیگنال را دور هندلر اصلی کتابخانه می‌پیچد (بدون جایگزینی کور).
@@ -362,30 +407,78 @@ class PocketClient:
         و اتصال دمو و واقعی هر دو می‌میرند. پس هندلر اصلی را wrap و delegate می‌کنیم.
         """
         _orig = client.handle_new_event
+        _skip_parse_events = {"updateStream", "updateAssets", "chafor", "updateCloseValue",
+                              "loadHistoryPeriod", "loadHistory", "updateOpenedDeals", "updateClosedDeals"}
 
         async def _wrapped(event_name=None, *args):
             _data = args[0] if args else None
             self.signal_frames_seen += 1
+            _ev = str(event_name or "")
             try:
-                _pl = _data
-                if isinstance(_data, (bytes, bytearray)):
-                    _raw = bytes(_data)
-                    if len(_raw) < 50000 and (b"ignal" in _raw or b'"asset"' in _raw or b'"symbol"' in _raw):
-                        _pl = json.loads(_raw.decode("utf-8", "ignore"))
-                    else:
-                        _pl = None
-                if _pl is not None:
-                    for _sig in parse_signal_payloads(_pl):
-                        _sig["_received_ts"] = time.time()
-                        _sig["source_event"] = str(event_name)
-                        self.recent_signals.append(_sig)
-                    if len(self.recent_signals) > 200:
-                        del self.recent_signals[:-200]
+                if len(self.frame_event_counts) < 80 or _ev in self.frame_event_counts:
+                    self.frame_event_counts[_ev] = self.frame_event_counts.get(_ev, 0) + 1
+                _desc = _frame_descriptor(_ev, _data)
+                if _desc:
+                    _sig_key = _desc.split(": ", 1)[0]
+                    self.recent_frame_descs = [d for d in self.recent_frame_descs if d.split(": ", 1)[0] != _sig_key]
+                    self.recent_frame_descs.append(_desc)
+                    if len(self.recent_frame_descs) > 10:
+                        del self.recent_frame_descs[:-10]
+            except Exception:
+                pass
+            try:
+                _is_signal_ev = "signal" in _ev.lower()
+                if _ev not in _skip_parse_events or _is_signal_ev:
+                    _pl = _data
+                    if isinstance(_data, (bytes, bytearray)):
+                        _raw = bytes(_data)
+                        if len(_raw) < 50000 and (b"ignal" in _raw or b'"asset"' in _raw or b'"symbol"' in _raw or b'"action"' in _raw):
+                            _pl = json.loads(_raw.decode("utf-8", "ignore"))
+                        else:
+                            _pl = None
+                    elif isinstance(_data, str):
+                        _t = _data.strip()
+                        # سرور گاهی JSON را رشته‌ای می‌فرستد؛ میدلویر کتابخانه قبل از هندلر اصلی بازش می‌کند.
+                        _pl = json.loads(_t) if (_t[:1] in ("{", "[") and len(_t) < 50000) else None
+                    if _pl is not None:
+                        for _sig in parse_signal_payloads(_pl):
+                            _sig["_received_ts"] = time.time()
+                            _sig["source_event"] = _ev
+                            self.recent_signals.append(_sig)
+                            self.signals_parsed_count += 1
+                        if len(self.recent_signals) > 200:
+                            del self.recent_signals[:-200]
             except Exception:
                 pass
             return await _orig(event_name, _data)
 
         client.sio.on("*", handler=_wrapped)
+
+    async def subscribe_signals(self) -> bool:
+        """اشتراک فید Signals: همان رویدادی که صفحهٔ وب موقع بازکردن بخش Signals می‌فرستد.
+
+        بدون این emit سرور هیچ فریم سیگنالی روی این سوکت نمی‌فرستد —
+        به همین دلیل نسخهٔ قبلی از ده‌ها فریم سوکت، صفر سیگنال می‌دید.
+        """
+        if self.simulation or not self._client:
+            return False
+        try:
+            await self._client.send("signals/subscribe")
+            self.signals_subscribed = True
+            log.info("signals/subscribe sent")
+            return True
+        except Exception:
+            log.warning("signals/subscribe failed", exc_info=True)
+            self.signals_subscribed = False
+            return False
+
+    async def unsubscribe_signals(self) -> None:
+        if self._client and self.signals_subscribed:
+            try:
+                await self._client.send("signals/unsubscribe")
+            except Exception:
+                pass
+        self.signals_subscribed = False
 
     def pop_signals(self) -> list[dict]:
         """سیگنال‌های دریافت‌شده از فید وب را برمی‌گرداند و بافر را خالی می‌کند."""
@@ -636,6 +729,10 @@ class PocketClient:
             self._ping_task.cancel()
             self._ping_task = None
         if self._client:
+            try:
+                await self.unsubscribe_signals()
+            except Exception:
+                pass
             try:
                 await self._client.disconnect()
             except Exception:

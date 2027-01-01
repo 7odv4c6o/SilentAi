@@ -40,7 +40,7 @@ from pocket_client import PocketClient, parse_auth_frame
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("bot")
-BOT_BUILD = "2027-01-01-connectfix2"
+BOT_BUILD = "2027-01-01-signalfix1"
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 tasks: dict[int, asyncio.Task] = {}
@@ -727,15 +727,27 @@ def _copy_snapshot_text(chat_id: int) -> str:
         "━━━━━━━━━━━━━━━━",
         f"🔄 به‌روزرسانی خودکار | 🕐 {_fmt_clock()} | وضعیت: {'🟢 در حال اجرا' if running else '🔴 متوقف'}",
         f"💳 حساب اجرا: {'🔴 واقعی' if last.get('exec_real') else '🟢 دمو'}",
-        f"📡 فریم سوکت دیده‌شده: {last.get('frames_seen', 0)} | کپی‌شده: {last.get('n_trades', 0)} | ردشده (دیررسیده/منقضی/ریسک): {last.get('n_skipped', 0)}",
+        f"📡 فریم سوکت (همهٔ رویدادها): {last.get('frames_seen', 0)} | سیگنال پارس‌شده: {last.get('n_signals_parsed', 0)} | کپی‌شده: {last.get('n_trades', 0)} | ردشده: {last.get('n_skipped', 0)}",
+        f"📶 اشتراک Signals: {'✅ ارسال شد (signals/subscribe)' if last.get('subscribed') else '❌ ارسال نشده/ناموفق'}",
         f"آخرین وضعیت: {last.get('status') or '-'}",
     ]
     if last.get("last_signal"):
         lines.append(f"آخرین سیگنال: {last['last_signal']}")
+    _ev_counts = last.get("event_counts") or {}
+    if _ev_counts:
+        _top = sorted(_ev_counts.items(), key=lambda kv: -kv[1])[:6]
+        lines.append("🧩 رویدادهای دیده‌شده: " + "، ".join(f"{k}×{v}" for k, v in _top))
     if not last.get("seen_any"):
-        lines.append("⏳ هنوز فریم سیگنال روی اتصال فعلی دریافت نشده است. اگر سرور سیگنال‌ها را فقط برای صفحهٔ وب بفرستد، این فید چیزی نمی‌بیند و ربات چیزی جعل نمی‌کند.")
+        if last.get("subscribed"):
+            lines.append("⏳ اشتراک Signals ارسال شده؛ هنوز فریم سیگنال پارس نشده است. شرح فریم‌های اخیر سرور زیر می‌آید تا معلوم شود سرور دقیقاً چه رویدادهایی می‌فرستد.")
+        else:
+            lines.append("⏳ اشتراک Signals روی این اتصال برقرار نشده است؛ بدون آن سرور سیگنالی نمی‌فرستد (لاگ سرور را ببین).")
+    _descs = last.get("frame_descs") or []
+    if _descs:
+        lines.append("🗂 آخرین فریم‌های دیده‌شده:")
+        for _d in _descs[-4:]:
+            lines.append("• " + str(_d)[:170])
     return "\n".join(lines)
-
 
 async def copy_signal_loop(chat_id: int, app):
     """کپی سیگنال‌های بخش Signals وب: بررسی زمان رسیدن/انقضا و اجرا روی حساب انتخابی.
@@ -755,7 +767,8 @@ async def copy_signal_loop(chat_id: int, app):
     _feed_target = (copy_last.get(chat_id) or {}).get("feed_msg")
     copy_last[chat_id] = {"started": time.time(), "status": "connecting", "exec_real": _real,
                           "feed_msg": _feed_target, "feed_text": None, "n_trades": 0, "n_skipped": 0,
-                          "seen_any": False, "last_signal": "", "frames_seen": 0}
+                          "seen_any": False, "last_signal": "", "frames_seen": 0, "subscribed": False,
+                          "n_signals_parsed": 0, "event_counts": {}, "frame_descs": []}
 
     async def _say_copy(text):
         _ft = (copy_last.get(chat_id) or {}).get("feed_msg")
@@ -777,6 +790,14 @@ async def copy_signal_loop(chat_id: int, app):
         copy_tasks.pop(chat_id, None)
         return
     _cancel_stale_open(chat_id)
+    # بدون این emit سرور هیچ فریم سیگنالی نمی‌فرستد (همان کاری که صفحهٔ وب Signals می‌کند)
+    _sub_ok = False
+    try:
+        _sub_ok = bool(await client.subscribe_signals()) if hasattr(client, "subscribe_signals") else False
+    except Exception:
+        _sub_ok = False
+    copy_last[chat_id]["subscribed"] = _sub_ok
+    _last_sub_ts = time.time()
     journal = SelfLearningStore(os.path.join(_SMART_DATA_DIR, "smart_journal.jsonl"))
     risk_mgr = SmartRiskManager(cfg)
     _seen_keys = set()
@@ -797,6 +818,18 @@ async def copy_signal_loop(chat_id: int, app):
                 except Exception:
                     _sigs = []
                 copy_last[chat_id]["frames_seen"] = int(getattr(client, "signal_frames_seen", 0) or 0)
+                copy_last[chat_id]["n_signals_parsed"] = int(getattr(client, "signals_parsed_count", 0) or 0)
+                copy_last[chat_id]["event_counts"] = dict(getattr(client, "frame_event_counts", {}) or {})
+                copy_last[chat_id]["frame_descs"] = list(getattr(client, "recent_frame_descs", []) or [])
+                copy_last[chat_id]["subscribed"] = bool(getattr(client, "signals_subscribed", False))
+                if time.time() - _last_sub_ts > 90:
+                    _last_sub_ts = time.time()
+                    try:
+                        if hasattr(client, "subscribe_signals"):
+                            await client.subscribe_signals()
+                    except Exception:
+                        pass
+                    copy_last[chat_id]["subscribed"] = bool(getattr(client, "signals_subscribed", False))
                 if _sigs:
                     copy_last[chat_id]["seen_any"] = True
                 for _sig in _sigs:

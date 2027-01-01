@@ -719,5 +719,75 @@ class ConnectWrapperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sigs[0]["direction"], "PUT")
 
 
+
+class SignalSubscribeTests(unittest.IsolatedAsyncioTestCase):
+    """رگرسیون باگ صفر سیگنال: باید signals/subscribe فرستاده شود؛ قالب واقعی camelCase پارس شود."""
+
+    def test_real_copy_signal_shape_camelcase(self):
+        from pocket_client import parse_signal_payloads
+        payload = {"symbol": "EURUSD_otc", "action": "call", "expiredAt": 1893456000,
+                   "amount": 10, "timeframe": 60, "signalId": "sig-1", "createdAt": 1893455700}
+        got = parse_signal_payloads(payload)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["direction"], "CALL")
+        self.assertEqual(got[0]["asset"], "EURUSD_otc")
+        self.assertEqual(got[0]["expiry_ts"], 1893456000.0)
+        self.assertEqual(got[0]["duration"], 60)
+        self.assertEqual(got[0]["signal_id"], "sig-1")
+
+    def test_nested_signals_list_and_own_deal_ignored(self):
+        from pocket_client import parse_signal_payloads
+        nested = {"data": {"signals": [{"asset": "EUR/HUF OTC", "direction": "sell", "duration": 60}]}}
+        got = parse_signal_payloads(nested)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["direction"], "PUT")
+        deal = {"asset": "EURUSD_otc", "command": 0, "openTime": "x", "closeTime": "y",
+                "openPrice": 1.0, "closePrice": 1.1, "percentProfit": 80}
+        self.assertEqual(parse_signal_payloads(deal), [])
+
+    async def test_subscribe_sends_event_and_wrapper_counts(self):
+        from pocket_client import PocketClient
+        pc = PocketClient()
+        sent = []
+
+        class FakeClient:
+            async def send(self, event, data=None):
+                sent.append(event)
+
+            async def handle_new_event(self, event_name=None, data=None):
+                return "handled"
+
+        class FakeSio:
+            def __init__(self):
+                self.handlers = {"/": {}}
+
+            def on(self, event, handler=None, namespace=None):
+                self.handlers.setdefault(namespace or "/", {})[event] = handler
+
+        fc = FakeClient()
+        fc.sio = FakeSio()
+        fc.sio.on("*", handler=fc.handle_new_event)
+        pc._client = fc
+        pc.simulation = False
+        self.assertTrue(await pc.subscribe_signals())
+        self.assertEqual(sent, ["signals/subscribe"])
+        self.assertTrue(pc.signals_subscribed)
+
+        pc._install_signal_listener(fc)
+        h = fc.sio.handlers["/"]["*"]
+        import json as _json
+        r = await h("signal", _json.dumps({"symbol": "GBPUSD_otc", "action": "put", "timeframe": 60, "expiredAt": 1893456000}))
+        self.assertEqual(r, "handled")                      # هندلر اصلی کتابخانه هنوز صدا زده می‌شود
+        sigs = pc.pop_signals()
+        self.assertEqual(len(sigs), 1)                      # رشتهٔ JSON هم پارس شد
+        self.assertEqual(sigs[0]["direction"], "PUT")
+        self.assertEqual(pc.frame_event_counts.get("signal"), 1)
+        self.assertTrue(any(d.startswith("signal:") for d in pc.recent_frame_descs))
+        # فریم دیل خودمان سیگنال ساخته نمی‌شود
+        await h("updateOpenedDeals", [{"asset": "EURUSD_otc", "command": 0, "openTime": "x",
+                                       "closeTime": "y", "openPrice": 1.0, "closePrice": 1.1, "percentProfit": 80}])
+        self.assertEqual(pc.pop_signals(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
