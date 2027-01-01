@@ -353,6 +353,40 @@ class PocketClient:
         self.recent_signals: list[dict] = []
         self.signal_frames_seen = 0
 
+    def _install_signal_listener(self, client) -> None:
+        """شنوندهٔ سیگنال را دور هندلر اصلی کتابخانه می‌پیچد (بدون جایگزینی کور).
+
+        ⚠️ در python-socketio فراخوانی دومِ sio.on("*", ...) مقدار handlers['/']['*']
+        را overwrite می‌کند؛ اگر مستقیم هندلر خودمان را ثبت کنیم،
+        handle_new_event کتابخانه (مسیر auth/کندل/بالانس) دیگر صدا زده نمی‌شود
+        و اتصال دمو و واقعی هر دو می‌میرند. پس هندلر اصلی را wrap و delegate می‌کنیم.
+        """
+        _orig = client.handle_new_event
+
+        async def _wrapped(event_name=None, *args):
+            _data = args[0] if args else None
+            self.signal_frames_seen += 1
+            try:
+                _pl = _data
+                if isinstance(_data, (bytes, bytearray)):
+                    _raw = bytes(_data)
+                    if len(_raw) < 50000 and (b"ignal" in _raw or b'"asset"' in _raw or b'"symbol"' in _raw):
+                        _pl = json.loads(_raw.decode("utf-8", "ignore"))
+                    else:
+                        _pl = None
+                if _pl is not None:
+                    for _sig in parse_signal_payloads(_pl):
+                        _sig["_received_ts"] = time.time()
+                        _sig["source_event"] = str(event_name)
+                        self.recent_signals.append(_sig)
+                    if len(self.recent_signals) > 200:
+                        del self.recent_signals[:-200]
+            except Exception:
+                pass
+            return await _orig(event_name, _data)
+
+        client.sio.on("*", handler=_wrapped)
+
     def pop_signals(self) -> list[dict]:
         """سیگنال‌های دریافت‌شده از فید وب را برمی‌گرداند و بافر را خالی می‌کند."""
         out = list(self.recent_signals)
@@ -456,22 +490,9 @@ class PocketClient:
             except Exception:
                 log.warning("ثبت هندلر بالانس ناموفق بود", exc_info=True)
 
-            # شنوندهٔ Signals: همهٔ فریم‌های سوکت را می‌بیند؛ فقط شکل سیگنال پارسر می‌شود
+            # شنوندهٔ Signals به‌صورت wrapper دور هندلر کتابخانه (نه جایگزینی آن)
             try:
-                async def _signal_frame(event=None, *args):
-                    self.signal_frames_seen += 1
-                    try:
-                        for pl in args:
-                            for _sig in parse_signal_payloads(pl):
-                                _sig["_received_ts"] = time.time()
-                                _sig["source_event"] = str(event)
-                                self.recent_signals.append(_sig)
-                        if len(self.recent_signals) > 200:
-                            del self.recent_signals[:-200]
-                    except Exception:
-                        pass
-
-                client.sio.on("*", handler=_signal_frame)
+                self._install_signal_listener(client)
             except Exception:
                 log.warning("ثبت شنوندهٔ سیگنال ناموفق بود", exc_info=True)
 

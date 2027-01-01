@@ -423,6 +423,39 @@ class FastStartTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cfg.force_demo)
         self.assertEqual(cfg.expiry_mode, "same_candle")
 
+    async def test_connection_selftest_reports_slots(self):
+        bot = self.bot
+        u_ok = {"demo_ssid": "x" * 32, "real_ssid": "", "uid": 12345,
+                "demo_dialect": "token", "real_dialect": "session",
+                "demo_lang": "en", "real_lang": "en", "demo_url": "", "real_url": "", "real_region": ""}
+
+        class FakePC:
+            simulation = False
+            connected_region = "EUROPA"
+            _ok = True
+
+            def __init__(self, *a, **k):
+                pass
+
+            async def connect(self, timeout=20):
+                return FakePC._ok
+
+            async def get_balance(self, timeout=8):
+                return "9999"
+
+            async def disconnect(self):
+                return None
+
+        with mock.patch.object(bot, "PocketClient", FakePC):
+            r_demo = await bot._smart_test_one(u_ok, True)
+            self.assertIn("✅ وصل شد", r_demo)
+            self.assertIn("EUROPA", r_demo)
+            r_real = await bot._smart_test_one(u_ok, False)
+            self.assertIn("فریم ثبت نشده", r_real)
+            FakePC._ok = False
+            r_fail = await bot._smart_test_one(u_ok, True)
+            self.assertIn("وصل نشد", r_fail)
+
     async def test_live_screen_edits_same_message(self):
         t, _kb = await self.press("live_screen")
         self.assertIn("تحلیل زنده", t)
@@ -644,6 +677,46 @@ class CopySignalLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("واقعی تنظیم شد", t)
         self.assertEqual(storage.get_user(cid).get("exec_account"), "real")
         self.assertFalse(self.bot._smart_cfg(cid).force_demo)
+
+
+
+class ConnectWrapperTests(unittest.IsolatedAsyncioTestCase):
+    """رگرسیون باگ «دمو/واقعی وصل نمی‌شود»: شنوندهٔ سیگنال نباید هندلر کتابخانه را بکشد."""
+
+    async def test_signal_wrapper_delegates_to_library_handler(self):
+        from pocket_client import PocketClient
+
+        class FakeSio:
+            def __init__(self):
+                self.handlers = {"/": {}}
+
+            def on(self, event, handler=None, namespace=None):
+                ns = namespace or "/"
+                self.handlers.setdefault(ns, {})[event] = handler  # assignment مثل socketio واقعی
+
+        class FakeClient:
+            def __init__(self):
+                self.sio = FakeSio()
+                self.calls = []
+
+                async def handle_new_event(event_name, data=None):
+                    self.calls.append(event_name)
+                    return "handled"
+
+                self.handle_new_event = handle_new_event
+                self.sio.on("*", handler=self.handle_new_event)
+
+        pc = PocketClient()
+        fc = FakeClient()
+        pc._install_signal_listener(fc)
+        h = fc.sio.handlers["/"]["*"]
+        r1 = await h("signal_update", {"asset": "EUR/HUF OTC", "direction": "sell", "duration": 60})
+        r2 = await h("auth/success", {"balance": 100})
+        self.assertEqual(fc.calls, ["signal_update", "auth/success"])  # هندلر اصلی هر دو را دید
+        self.assertEqual((r1, r2), ("handled", "handled"))
+        sigs = pc.pop_signals()
+        self.assertEqual(len(sigs), 1)
+        self.assertEqual(sigs[0]["direction"], "PUT")
 
 
 if __name__ == "__main__":

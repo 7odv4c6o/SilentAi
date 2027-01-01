@@ -40,6 +40,7 @@ from pocket_client import PocketClient, parse_auth_frame
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("bot")
+BOT_BUILD = "2027-01-01-connectfix2"
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 tasks: dict[int, asyncio.Task] = {}
@@ -364,6 +365,7 @@ def _smart_keyboard(u: dict, cfg: SmartCandleConfig) -> InlineKeyboardMarkup:
          InlineKeyboardButton("🔴 فشار فروشندگان", callback_data="smart_sell")],
         [InlineKeyboardButton(f"{'✅ ' if _acc_demo else ''}🟢 حساب دمو", callback_data="smart_acc_demo"),
          InlineKeyboardButton(f"{'✅ ' if _acc_real else ''}🔴 حساب واقعی", callback_data="smart_acc_real")],
+        [InlineKeyboardButton("🔌 تست اتصال دمو/واقعی", callback_data="smart_test_conn")],
         [InlineKeyboardButton(f"⏱ زمان تحلیل: {_prof} ↻", callback_data="smart_timing"),
          InlineKeyboardButton(f"⌛ انقضا: {_smart_expiry_label(cfg)} ↻", callback_data="smart_expiry")],
         [InlineKeyboardButton(f"🎯 حداقل امتیاز ورود: {int(cfg.min_score)} ↻", callback_data="smart_minscore"),
@@ -655,6 +657,35 @@ def _smart_learned_block(chat_id: int, asset: str, direction: str) -> str:
     return ""
 
 
+async def _smart_test_one(u: dict, demo: bool) -> str:
+    """تست اتصال یک اسلات (دمو/واقعی) بدون شروع حلقه؛ نتیجهٔ دقیق برای عیب‌یابی."""
+    _c = _creds_for(u, demo)
+    if not _c["ssid"]:
+        return "❌ فریم ثبت نشده است"
+    if not u.get("uid"):
+        return "❌ UID ثبت نشده (فریم ناقص ذخیره شده؛ فریم کامل auth را دوباره بفرست)"
+    _client = PocketClient(_c["ssid"], int(u["uid"]), demo, assets=None,
+                           dialect=_c["dialect"], lang=_c["lang"], auth_url=_c["auth_url"],
+                           region_url=_c["region_url"])
+    if _client.simulation:
+        return "❌ در حالت شبیه‌سازی ماند (SSID/UID ناقص است)"
+    try:
+        _ok = await _client.connect(timeout=20)
+        if not _ok:
+            return "❌ وصل نشد (auth رد شد یا سرور پیدا نشد؛ فریم تازه لازم است)"
+        _bal = None
+        try:
+            _bal = await _client.get_balance(timeout=8)
+        except Exception:
+            pass
+        return f"✅ وصل شد | منطقه: {_client.connected_region or '-'} | موجودی: {_bal if _bal is not None else '-'}"
+    finally:
+        try:
+            await _client.disconnect()
+        except Exception:
+            pass
+
+
 def _smart_train_predictor(chat_id: int, cfg, predictor) -> str:
     """آموزش/بازآموزی مدل چندبازه‌ای از تیک‌های واقعی (فقط در نخ جدا صدا زده شود).
 
@@ -914,7 +945,8 @@ async def copy_signal_loop(chat_id: int, app):
     except asyncio.CancelledError:
         pass
     finally:
-        copy_tasks.pop(chat_id, None)
+        if copy_tasks.get(chat_id) is asyncio.current_task():
+            copy_tasks.pop(chat_id, None)
         try:
             await client.disconnect()
         except Exception:
@@ -1284,7 +1316,8 @@ async def smart_loop(chat_id: int, app):
     except asyncio.CancelledError:
         pass
     finally:
-        smart_tasks.pop(chat_id, None)
+        if smart_tasks.get(chat_id) is asyncio.current_task():
+            smart_tasks.pop(chat_id, None)
         try:
             recorder.flush()
         except Exception:
@@ -2899,6 +2932,22 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     _msg_acc += "\nحلقه با حساب انتخاب‌شده دوباره در همین پیام شروع شد."
                 await safe_edit(q, _msg_acc + "\n" + _smart_panel_text(chat_id, storage.get_user(chat_id), _smart_cfg(chat_id)),
                                 reply_markup=_smart_keyboard(storage.get_user(chat_id), _smart_cfg(chat_id)))
+
+        elif d == "smart_test_conn":
+            await safe_edit(q, "🔌 در حال تست اتصال دمو و واقعی... (ممکن است تا حدود ۴۰ ثانیه طول بکشد)",
+                            reply_markup=_smart_keyboard(storage.get_user(chat_id), _smart_cfg(chat_id)))
+            _u_t = storage.get_user(chat_id)
+            _r_demo = await _smart_test_one(_u_t, True)
+            _r_real = await _smart_test_one(_u_t, False)
+            await safe_edit(q,
+                "🔌 نتیجهٔ تست اتصال\n"
+                "━━━━━━━━━━━━━━━━\n"
+                f"🟢 دمو: {_r_demo}\n"
+                f"🔴 واقعی: {_r_real}\n"
+                f"🏷 نسخهٔ در حال اجرا روی سرور: {BOT_BUILD}\n\n"
+                "اگر هر دو «وصل نشد» بود: فریم auth تازه از مرورگر لازم است (با لاگ‌اوت یا عوض‌شدن نشست، توکن قبلی باطل می‌شود). "
+                "اگر این پیام نسخهٔ جدید را نشان نمی‌دهد، یعنی فایل جدید روی سرور ننشسته و آپدیت اعمال نشده است.",
+                reply_markup=_smart_keyboard(storage.get_user(chat_id), _smart_cfg(chat_id)))
 
         elif d.startswith("smart_tgl_"):
             _field = {"smart_tgl_analysis": "ai_auto_analysis", "smart_tgl_entry": "ai_auto_entry",
