@@ -80,6 +80,7 @@ class SmartCandleConfig:
     majority_closed_trend_guard: bool = True  # وتوی روند کندل‌های بستهٔ اخیر مخالف
     majority_candle_quality: bool = True      # حداقل بدنه/موقعیت بسته‌شدن کندل جاری
     majority_score_veto: bool = True          # وتوی اختلاف شدید امتیاز مخالف
+    majority_min_ticks: int = 15             # حداقل تیک جهت‌دار برای قابل‌اعتماد بودن فشار
     force_demo: bool = False              # اجرای Smart روی دمو اجباری (گزینهٔ سوم شروع)
     # مدیریت ریسک (پیش‌فرض محافظه‌کارانه؛ اجرا روی دمو)
     amount_pct: float = 0.5

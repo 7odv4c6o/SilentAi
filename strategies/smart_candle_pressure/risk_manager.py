@@ -29,14 +29,20 @@ class SmartRiskManager:
         closed = [t for t in (trades or []) if t.get("result") in ("win", "loss", "draw")]
         closed.sort(key=lambda t: float(t.get("entry_time") or 0), reverse=True)
 
-        # باخت‌های پیاپی (تساوی زنجیره را نمی‌شکند و حساب هم نمی‌شود)
+        # باخت‌های پیاپی — فقط زنجیرهٔ امروز (تساوی زنجیره را نمی‌شکند و حساب هم نمی‌شود)؛
+        # «توقف امروز» واقعی است: از فردا زنجیره از صفر شروع می‌شود. قفل همیشگی روی کل تاریخچه
+        # بن‌بست می‌ساخت (ترید ممنوع ← بردِ شکستن زنجیره ناممکن ← قفل همیشگی). سقف ۰ یعنی بدون سقف.
+        day0 = self._today_start(float(now_ts))
         consec = 0
         for t in closed:
+            if float(t.get("entry_time") or 0) < day0:
+                break
             if t["result"] == "loss":
                 consec += 1
             elif t["result"] == "win":
                 break
-        if consec >= int(cfg.max_consecutive_losses or 3):
+        _maxc = int(cfg.max_consecutive_losses or 0)
+        if _maxc > 0 and consec >= _maxc:
             return False, f"رسیدن به سقف باخت پیاپی ({consec} باخت)؛ توقف امروز", 0.0
 
         # کول‌داون بعد از آخرین باخت (از زمان انقضای آن معامله)

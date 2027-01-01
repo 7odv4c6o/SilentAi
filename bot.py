@@ -40,7 +40,7 @@ from pocket_client import PocketClient, parse_auth_frame
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("bot")
-BOT_BUILD = "2027-01-01-precise1"
+BOT_BUILD = "2027-01-01-precise2"
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 tasks: dict[int, asyncio.Task] = {}
@@ -463,6 +463,7 @@ def _smart_risk_keyboard(cfg: SmartCandleConfig) -> InlineKeyboardMarkup:
     _ks = "⛔ کیل سوییچ فعال است" if cfg.kill_switch else "🛑 فعال‌کردن کیل سوییچ"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(_ks, callback_data="smart_kill")],
+        [InlineKeyboardButton("🔁 سقف باخت پیاپی", callback_data="smart_consec")],
         [InlineKeyboardButton("🔥 پنل Smart", callback_data="smart_panel")],
         [InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
     ])
@@ -474,7 +475,7 @@ def _smart_risk_text(cfg: SmartCandleConfig) -> str:
         "━━━━━━━━━━━━━━━━\n"
         f"مبلغ هر ترید: {float(cfg.amount_pct):g}٪ موجودی حساب\n"
         f"سقف ضرر روزانه: {float(cfg.max_daily_loss_pct):g}٪\n"
-        f"حداکثر باخت پیاپی: {int(cfg.max_consecutive_losses)}\n"
+        f"حداکثر باخت پیاپی: {int(cfg.max_consecutive_losses) if int(cfg.max_consecutive_losses or 0) > 0 else 'بدون سقف'}\n"
         f"کول‌داون بعد از باخت: {int(cfg.cooldown_after_loss_sec)} ثانیه\n"
         "معاملات هم‌زمان: حداکثر ۱ | مارتینگل و جبران ضرر: غیرفعال\n"
         f"🛑 کیل سوییچ: {'⛔ فعال — هیچ تریدی ثبت نمی‌شود' if cfg.kill_switch else '✅ غیرفعال'}"
@@ -598,7 +599,9 @@ def _smart_snapshot_text(chat_id: int) -> str:
         if st.get("pending"):
             lines.append(f"   ⏳ در انتظار استارت کندل: {st['pending']}")
         if st.get("pending_note"):
-            lines.append(f"   {st['pending_note']}")
+            _pn_ts = float(st.get("pending_note_ts") or 0)
+            if not _pn_ts or time.time() - _pn_ts <= 180:
+                lines.append(f"   {st['pending_note']}")
         _st_state = st.get("entry_state") or ""
         _st_prob = st.get("prob_win")
         if _st_state or _st_prob is not None:
@@ -846,8 +849,10 @@ async def smart_loop(chat_id: int, app):
 
         def _cancel_note(_why):
             _pending_smart.pop(asset, None)
+            traded_keys.add(_key)
             _st["pending"] = ""
             _st["pending_note"] = f"⏳ ورود سر کندل {_dir} لغو شد: {_why}"
+            _st["pending_note_ts"] = time.time()
             log.info("smart pending cancelled %s %s: %s", chat_id, asset, _why)
 
         try:
@@ -859,6 +864,7 @@ async def smart_loop(chat_id: int, app):
                     [t for t in storage.paper_trades(chat_id, limit=300) if t.get("setup") == "smart_pressure"],
                     _bal, None, _key, time.time())
                 if not _ok_r:
+                    smart_last[chat_id]["status"] = _reason_r
                     _cancel_note(f"ریسک: {_reason_r}")
                     return
             else:
@@ -877,7 +883,8 @@ async def smart_loop(chat_id: int, app):
                     if chat_id not in smart_tasks or _smart_cfg(chat_id).kill_switch:
                         _cancel_note("حلقه متوقف یا کیل‌سوییچ فعال شد")
                         return
-                await asyncio.sleep(0.05)
+                _remain_w = _boundary - time.time()
+                await asyncio.sleep(0.01 if _remain_w < 2 else 0.05)
             # --- از اینجا تا فراخوانی سفارش هیچ await شبکه‌ای نداریم (فقط پولینگ محلی تیک) ---
             _cfg = _smart_cfg(chat_id)
             if _cfg.kill_switch or chat_id not in smart_tasks:
@@ -908,9 +915,9 @@ async def smart_loop(chat_id: int, app):
                 _sh = float(pend.get("sig_high") or _sc)
                 _sl = float(pend.get("sig_low") or _so)
             _srng = abs(_sh - _sl) or abs(_sc - _so)
-            _sopp = (_so - _sc) if _dir == "CALL" else (_sc - _so)
-            if _so and _sc and _srng > 0 and _sopp > 0.10 * _srng:
-                _cancel_note("کندل سیگنال مخالف بسته شد؛ ورود سر کندل کنسل شد")
+            _sdir_move = (_sc - _so) if _dir == "CALL" else (_so - _sc)
+            if _so and _sc and _srng > 0 and _sdir_move < 0.10 * _srng:
+                _cancel_note("کندل سیگنال در جهت سیگنال بسته نشد (تأیید نهایی کندل)؛ ورود کنسل شد")
                 return
             if len(_sig_ticks) >= 11:
                 _up = _dn = 0
@@ -925,10 +932,14 @@ async def smart_loop(chat_id: int, app):
                 if _tot >= 10 and _oppn >= 0.60 * _tot:
                     _cancel_note("فشار انتهای کندل سیگنال برگشت (تیک‌های مخالف غالب شدند)")
                     return
+                _same_n = _up if _dir == "CALL" else _dn
+                if _tot >= 10 and _same_n < 0.55 * _tot:
+                    _cancel_note("فشار غالب تا انتهای کندل سیگنال حفظ نشد؛ ورود کنسل شد")
+                    return
             _entry_price = float(pend.get("new_open_eff") or 0)
             _entry_time = int(pend.get("new_candle_open") or _boundary)
             if not _entry_price:
-                _poll_end = min(_boundary + 2.5, max(time.time(), float(_boundary)) + 1.5)
+                _poll_end = min(_boundary + 0.8, max(time.time(), float(_boundary)) + 0.8)
                 while time.time() < _poll_end:
                     if pend.get("new_open_eff"):
                         _entry_price = float(pend["new_open_eff"])
@@ -942,7 +953,7 @@ async def smart_loop(chat_id: int, app):
                         if _nt:
                             _entry_price = float(_nt[0]["price"])
                             break
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.02)
             if not _entry_price:
                 _entry_price = _sc or float(_dec.entry_price or 0)
             _t_call = time.time()
@@ -984,6 +995,7 @@ async def smart_loop(chat_id: int, app):
                 return
             _offset = _t_call - _boundary
             _st["pending_note"] = f"✅ ورود سر کندل: {_dec.action} | شروع سفارش {_offset:+.1f}s نسبت به استارت کندل | مدت {_dur} ثانیه"
+            _st["pending_note_ts"] = time.time()
             # سفارش اول؛ پیام تلگرام بعد از ثبت سفارش (نه قبل از آن)
             _ores = None
             _msg = None
@@ -1001,6 +1013,7 @@ async def smart_loop(chat_id: int, app):
                     _placed_at = float(_opened.get("placed_at") or _t_call)
                     _offset = _placed_at - _boundary
                     _st["pending_note"] = f"✅ ورود سر کندل: {_dec.action} | سفارش {_offset:+.1f} ثانیه بعد از استارت کندل ثبت شد | مدت {_dur} ثانیه"
+                    _st["pending_note_ts"] = time.time()
                 try:
                     _msg = await app.bot.send_message(chat_id, _text0, reply_markup=_signal_keyboard(False))
                     storage.set_paper_message(_tid, _msg.message_id)
@@ -1024,6 +1037,7 @@ async def smart_loop(chat_id: int, app):
                     _ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
                 _offset = _t_call - _boundary
                 _st["pending_note"] = f"✅ ورود سر کندل: {_dec.action} | سفارش {_offset:+.1f} ثانیه نسبت به استارت کندل شروع شد | مدت {_dur} ثانیه"
+                _st["pending_note_ts"] = time.time()
                 try:
                     _msg = await app.bot.send_message(chat_id, _text0, reply_markup=_signal_keyboard(False))
                     storage.set_paper_message(_tid, _msg.message_id)
@@ -1207,6 +1221,8 @@ async def smart_loop(chat_id: int, app):
                         asset, {"ticks": [], "candle_open": c_open_t})
                     if st.get("candle_open") != c_open_t:
                         st["candle_open"] = c_open_t
+                        if not _pending_smart.get(asset):
+                            st["pending_note"] = ""
                     # تیک واقعی از استریم updateStream؛ نمونه‌برداری دوره‌ای از قیمت کندل تیک نیست (حذف شد).
                     _stream_ticks = []
                     if hasattr(client, "get_ticks"):
@@ -1263,7 +1279,7 @@ async def smart_loop(chat_id: int, app):
                         closed = _ck[1]
                     try:
                         _t5, _t15 = await _htf_trends(client, asset, trend_cache)
-                        _m5d, _m15d = _t5.get("direction"), _t15.get("direction")
+                        _m5d, _m15d = _htf_lean(_t5), _htf_lean(_t15)
                     except Exception:
                         _m5d = _m15d = None
                     dec = strat.decide(asset=asset, candle_open_time=c_open_t, timeframe_sec=60,
@@ -1611,6 +1627,26 @@ def _make_exec_client(u: dict) -> PocketClient:
     return PocketClient(c["ssid"], u.get("uid", 0) or 0, demo, assets=None,
                         dialect=c["dialect"], lang=c["lang"], auth_url=c["auth_url"],
                         region_url=c.get("region_url", ""))
+
+
+def _htf_lean(t):
+    """جهت متمایل تایم‌بالا برای Smart: جهت قطعی روند، یا اکثریت قوی چک‌های روند (۴ از ۵ در برابر حداکثر ۱).
+
+    trend_for فقط وقتی جهت قطعی می‌دهد که هر ۵ چک پاس شوند؛ برای وتوی دقیقِ خلاف‌روند،
+    شواهد قویِ یک‌طرفه (حتی بدون جهت قطعی) هم کافی است.
+    """
+    if not t:
+        return None
+    if t.get("direction"):
+        return t["direction"]
+    ch = t.get("checks") or {}
+    bull = sum(1 for v in (ch.get("bullish") or {}).values() if v)
+    bear = sum(1 for v in (ch.get("bearish") or {}).values() if v)
+    if bear >= 4 and bull <= 1:
+        return "PUT"
+    if bull >= 4 and bear <= 1:
+        return "CALL"
+    return None
 
 
 async def _htf_trends(client, asset, cache):
@@ -3003,6 +3039,11 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await safe_edit(q, _smart_ai_text(chat_id, cfg), reply_markup=_smart_ai_keyboard(cfg))
 
         elif d == "smart_risk":
+            await safe_edit(q, _smart_risk_text(cfg), reply_markup=_smart_risk_keyboard(cfg))
+
+        elif d == "smart_consec":
+            cfg.max_consecutive_losses = int(_smart_cycle(int(cfg.max_consecutive_losses or 0), [3, 5, 8, 0]))
+            _smart_save_cfg(chat_id, cfg)
             await safe_edit(q, _smart_risk_text(cfg), reply_markup=_smart_risk_keyboard(cfg))
 
         elif d == "smart_kill":

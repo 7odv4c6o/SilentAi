@@ -407,6 +407,16 @@ class MajorityPressureTests(unittest.TestCase):
         self.assertNotEqual(dec.action, "CALL", dec.reasons)
         self.assertTrue(any("بدنهٔ کندل جاری ضعیف" in r for r in dec.reasons), dec.reasons)
 
+    def test_majority_min_ticks_blocks_small_sample(self):
+        closed = _closed_series()
+        op = closed[-1]["close"]
+        ticks = [{"ts": BASE + 11 + s, "price": op + s * 0.00012} for s in range(12)]  # فقط ۱۱ تیک جهت‌دار
+        cur = ticks[-1]["price"]
+        cfg = SmartCandleConfig(majority_pressure_mode=True, force_demo=True)
+        dec = _decide(cfg, ticks, op, cur, op - 0.0001, cur, closed, now_off=22)
+        self.assertNotEqual(dec.action, "CALL", dec.reasons)
+        self.assertTrue(any("تعداد تیک جهت‌دار کافی نیست" in r for r in dec.reasons), dec.reasons)
+
 
 class FastStartTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -605,6 +615,20 @@ class TickStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pc.tick_stats()["assets"], 1)
         await handlers["chafor"]([{"asset": "EURUSD_otc", "value": 1.1}])
         self.assertEqual(pc.chafor_frames_seen, 1)
+
+    def test_htf_lean_from_checks(self):
+        bot = self.bot
+        self.assertEqual(bot._htf_lean({"direction": "CALL"}), "CALL")
+        bear = {"direction": None, "checks": {"bullish": {"a": True, "b": False, "c": False, "d": False, "e": False},
+                                              "bearish": {"a": True, "b": True, "c": True, "d": True, "e": False}}}
+        self.assertEqual(bot._htf_lean(bear), "PUT")
+        bull = {"direction": None, "checks": {"bullish": {"a": True, "b": True, "c": True, "d": True, "e": True},
+                                              "bearish": {"a": False, "b": False, "c": False, "d": False, "e": True}}}
+        self.assertEqual(bot._htf_lean(bull), "CALL")
+        mixed = {"direction": None, "checks": {"bullish": {"a": True, "b": True, "c": True},
+                                               "bearish": {"a": True, "b": True, "c": True}}}
+        self.assertIsNone(bot._htf_lean(mixed))
+        self.assertIsNone(bot._htf_lean(None))
 
     async def test_snapshot_hides_scores_without_valid_ticks(self):
         bot = self.bot

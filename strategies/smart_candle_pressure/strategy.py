@@ -326,10 +326,14 @@ class SmartCandlePressure:
                     _mfails.append(f"موقعیت قیمت در کندل پایین است (بسته‌شدن {_cp:.2f} از کندل)؛ قدرت خرید کافی نیست")
                 if _dom == "PUT" and _cp > 0.40:
                     _mfails.append(f"موقعیت قیمت در کندل بالا است (بسته‌شدن {_cp:.2f} از کندل)؛ قدرت فروش کافی نیست")
+            if getattr(cfg, "majority_min_ticks", 15):
+                _nticks = int(dec.tick_up or 0) + int(dec.tick_down or 0)
+                if _nticks < int(cfg.majority_min_ticks):
+                    _mfails.append(f"تعداد تیک جهت‌دار کافی نیست ({_nticks} تیک؛ حداقل {int(cfg.majority_min_ticks)})؛ فشار روی نمونهٔ کوچک قابل اعتماد نیست")
             if getattr(cfg, "majority_score_veto", True):
                 _dom_sc = dec.score_call if _dom == "CALL" else dec.score_put
                 _opp_sc = dec.score_put if _dom == "CALL" else dec.score_call
-                if (_opp_sc - _dom_sc) >= 20:
+                if (_opp_sc - _dom_sc) >= 15:
                     _mfails.append(f"امتیاز کلی خلاف جهت غالب است (CALL {dec.score_call:.0f} / PUT {dec.score_put:.0f})؛ ورود ممنوع")
             _ver_m = persistence.get("verdicts") or []
             if _ver_m and not any(("GROWING" in v or "STABLE" in v) for v in _ver_m):

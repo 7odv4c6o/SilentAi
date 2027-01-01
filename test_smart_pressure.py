@@ -139,10 +139,19 @@ class PureLogicTests(unittest.TestCase):
         dup = [{"signal_key": "k3", "result": "win", "profit": 5, "entry_time": now - 1000, "expiry_time": now - 900}]
         ok, _r, _a = rm.check(dup, 10000, None, "k3", now)
         self.assertFalse(ok)  # تکراری
+        day0 = rm._today_start(now)
         losses = [{"signal_key": f"L{i}", "result": "loss", "profit": -50,
-                   "entry_time": now - 1000 - i * 100, "expiry_time": now - 900 - i * 100} for i in range(3)]
+                   "entry_time": day0 + 3600 + i * 100, "expiry_time": day0 + 3660 + i * 100} for i in range(3)]
         ok, _r, _a = rm.check(losses, 10000, None, "k9", now)
-        self.assertFalse(ok)  # ۳ باخت پیاپی
+        self.assertFalse(ok)  # ۳ باخت پیاپی امروز
+        # زنجیرهٔ باخت دیروز نباید امروز را قفل کند («توقف امروز» واقعی است، نه قفل همیشگی)
+        losses_y = [{"signal_key": f"Y{i}", "result": "loss", "profit": -50,
+                     "entry_time": day0 - 1000 - i * 100, "expiry_time": day0 - 900 - i * 100} for i in range(3)]
+        ok, _r, _a = rm.check(losses_y, 10000, None, "k9", now)
+        self.assertTrue(ok, _r)
+        # سقف ۰ = بدون سقف (کول‌داون ممکن است جدا مسدود کند، ولی پیام نباید سقف زنجیره باشد)
+        ok, _r, _a = SmartRiskManager(SmartCandleConfig(max_consecutive_losses=0)).check(losses, 10000, None, "k9", now)
+        self.assertTrue(ok or "باخت پیاپی" not in _r, _r)
         cfg_k = SmartCandleConfig(kill_switch=True)
         ok, _r, _a = SmartRiskManager(cfg_k).check([], 10000, None, "k9", now)
         self.assertFalse(ok)  # کیل سوییچ
@@ -276,6 +285,16 @@ class BotPanelTests(unittest.IsolatedAsyncioTestCase):
         t, _kb = await self.press("smart_start")
         self.assertIn("کیل سوییچ", t)
         self.assertNotIn(self.chat, self.bot.smart_tasks)
+
+    async def test_risk_panel_consecutive_cycle(self):
+        t, kb = await self.press("smart_risk")
+        self.assertIn("حداکثر باخت پیاپی", t)
+        datas = [b.callback_data for row in kb.inline_keyboard for b in row]
+        self.assertIn("smart_consec", datas)
+        await self.press("smart_consec")
+        self.assertEqual(self.bot._smart_cfg(self.chat).max_consecutive_losses, 5)
+        await self.press("smart_consec")
+        self.assertEqual(self.bot._smart_cfg(self.chat).max_consecutive_losses, 8)
 
     async def test_loop_places_demo_call(self):
         bot = self.bot
