@@ -117,11 +117,10 @@ def main_menu(user: dict) -> InlineKeyboardMarkup:
                               (_cid in ai_tasks and not ai_tasks[_cid].done())) or user.get("auto_trade"))
     if _running:
         auto = "⏸ توقف ترید خودکار"
-    elif (user.get("main_engine") or "sniper") == "sniper":
-        auto = ("▶️ شروع ترید خودکار (🤖 هوش مصنوعی)" if (user.get("trade_mode") or "setup") == "ai"
-                else "▶️ شروع ترید خودکار (🎯 ستاپ Sniper)")
+    elif (user.get("trade_mode") or "setup") == "ai":
+        auto = "▶️ شروع ترید خودکار (🤖 هوش مصنوعی)"
     else:
-        auto = "▶️ شروع ترید خودکار (موتور کلاسیک)"
+        auto = "▶️ شروع ترید خودکار (🎯 ستاپ Sniper)"
     kb = [
         [InlineKeyboardButton(auto, callback_data="toggle_auto")],
         [InlineKeyboardButton(f"🔄 اکانت فعلی: {mode} — تغییر", callback_data="switch_mode")],
@@ -157,81 +156,6 @@ async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("منو:", reply_markup=main_menu(u))
 
 
-# ---------- حلقه ترید خودکار ----------
-async def trade_loop(chat_id: int, app):
-    user = storage.get_user(chat_id)
-    client = _make_client(user, assets=None)
-    ok = await client.connect(timeout=25 if not user["is_demo"] else 15)
-    _maybe_save_region(chat_id, user, client)
-    mode = "demo" if user["is_demo"] else "real"
-    if client.simulation:
-        conn_txt = "⚠️ شبیه‌سازی — SSID/UID وارد نشده"
-    elif ok:
-        conn_txt = "✅ اتصال به Pocket Option برقرار است"
-    else:
-        conn_txt = "❌ اتصال برقرار نشد — توکن کهنه/ردشده است؛ فریم auth تازه بفرست"
-    await app.bot.send_message(chat_id,
-        f"🤖 ترید خودکار شروع شد — حالت {'دمو' if user['is_demo'] else 'واقعی'}\n"
-        f"اتصال: {conn_txt}")
-    try:
-        while True:
-            user = storage.get_user(chat_id)
-            if not user["auto_trade"]:
-                break
-            if storage.today_profit(chat_id) <= -abs(user["daily_loss_limit"]):
-                storage.update_user(chat_id, auto_trade=0)
-                await app.bot.send_message(chat_id,
-                    "🛑 حد ضرر روزانه رسید — ترید خودکار متوقف شد.")
-                break
-            # اسکن خودکار همه ارزهای فعال و انتخاب بهترین سیگنال (اطمینان، بعد payout)
-            results = await client.scan_assets(timeframe=60, count=60,
-                                               min_confidence=user["min_confidence"],
-                                               min_payout=int(user.get("min_payout", 90) or 0))
-            user = storage.get_user(chat_id)
-            if not user["auto_trade"]:
-                break
-            candidates = [r for r in results if r.get("signal")]
-            if candidates:
-                best = candidates[0]
-                asset = best["asset"]
-                payout_txt = f" | payout {best['payout']}٪" if best.get("payout") else ""
-                log.info("auto-scan best: %s %s conf=%s%% payout=%s%%",
-                         asset, best["signal"], best.get("confidence", 0), best.get("payout", 0))
-                tid = storage.add_trade(chat_id, asset, best["signal"],
-                                        user["amount"], user["duration"], mode)
-                await app.bot.send_message(chat_id,
-                    f"🎯 بهترین سیگنال خودکار: {best['signal']} روی {asset} | اطمینان {best['confidence']}٪{payout_txt}\n"
-                    f"مبلغ {user['amount']}$ | مدت {user['duration']}s\n"
-                    f"دلیل‌ها: {'؛ '.join(best.get('reasons', [])[:3])}")
-                res = await client.place_order(asset, user["amount"], best["signal"], user["duration"])
-                if res.get("ok"):
-                    storage.close_trade(tid, "win" if res["win"] else "loss", res["profit"])
-                    emoji = "✅ سود" if res["win"] else "❌ ضرر"
-                    await app.bot.send_message(chat_id,
-                        f"{emoji} — {asset} {best['signal']} | سود/ضرر: {res['profit']:+.2f}$")
-                else:
-                    try:
-                        storage.delete_trade(tid)
-                    except Exception:
-                        storage.close_trade(tid, "error", 0)
-                    await app.bot.send_message(chat_id, f"⚠️ خطا در ثبت ترید: {res.get('error')}")
-                await asyncio.sleep(3)
-            else:
-                top = results[0] if results else {}
-                log.info("auto-scan %s: سیگنالی بالای حدنصاب نبود (بهترین: %s با %s٪ payout=%s٪، بررسی‌شده: %s ارز)",
-                         chat_id, top.get("asset"), top.get("confidence", 0),
-                         top.get("payout", 0), len(results))
-
-            log.info("trade_loop %s: یک دور اسکن تمام شد، ۱۵ ثانیه صبر", chat_id)
-            await asyncio.sleep(15)
-    except asyncio.CancelledError:
-        pass
-    finally:
-        await client.disconnect()
-        await app.bot.send_message(chat_id, "⏹ ترید خودکار متوقف شد.")
-
-
-# ---------- Silent Sniper V1 (Live Execution) ----------
 def _fmt_ts(ts) -> str:
     try:
         return datetime.fromtimestamp(float(ts), tz=TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -1564,7 +1488,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if _ai_run:
                 ai_tasks[chat_id].cancel()
             await safe_edit(q, "⏸ ترید خودکار متوقف شد.", reply_markup=main_menu(storage.get_user(chat_id)))
-        elif (u.get("main_engine") or "sniper") == "sniper":
+        else:
             # انتخاب روش ترید: با ستاپ یا با هوش مصنوعی (هر دو روی حساب اجرا)
             _mode_kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton("🎯 ترید با ستاپ‌های Silent Sniper", callback_data="mode_setup")],
@@ -1580,15 +1504,6 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "🤖 هوش مصنوعی: خودِ AI بازار را تحلیل می‌کند، جهت ترید را مشخص می‌کند و سیگنال می‌فرستد.\n\n"
                 "در هر دو روش زمان ورود و انقضای ۶۰ ثانیه‌ای خودکار تعیین و در پیام سیگنال (ساعت تهران) نوشته می‌شود.",
                 reply_markup=_mode_kb)
-        else:
-            if not u["is_demo"]:
-                await safe_edit(q, 
-                    "🔴 حالت واقعی فعال است! برای شروع، اول بنویس: CONFIRM_REAL\n"
-                    "یا برگرد به دمو.", reply_markup=main_menu(u))
-                return
-            storage.update_user(chat_id, auto_trade=1)
-            tasks[chat_id] = asyncio.create_task(trade_loop(chat_id, ctx.application))
-            await safe_edit(q, "▶️ ترید خودکار در حالت دمو شروع شد...", reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d == "switch_mode":
         if u["is_demo"]:
@@ -1722,52 +1637,23 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif d == "settings":
         pay_now = int(u.get("min_payout", 90) or 0)
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("مبلغ +0.5$", callback_data="amt_up"),
-             InlineKeyboardButton("مبلغ -0.5$", callback_data="amt_down")],
-            [InlineKeyboardButton("مدت 30s", callback_data="dur_30"),
-             InlineKeyboardButton("مدت 60s", callback_data="dur_60"),
-             InlineKeyboardButton("مدت 120s", callback_data="dur_120")],
             [InlineKeyboardButton("payout ≥90٪", callback_data="pay_90"),
              InlineKeyboardButton("≥85٪", callback_data="pay_85"),
              InlineKeyboardButton("≥80٪", callback_data="pay_80"),
              InlineKeyboardButton("همه ارزها", callback_data="pay_0")],
-            [InlineKeyboardButton(f"موتور اصلی دکمه شروع ترید: {'🎯 Sniper + 🤖 AI' if (u.get('main_engine') or 'sniper') == 'sniper' else 'کلاسیک'} ↻",
-                                  callback_data="set_engine")],
             [InlineKeyboardButton("🔙 منو", callback_data="back")],
         ])
         await safe_edit(q,
-            f"⚙️ مبلغ: {u['amount']}$ | مدت: {u['duration']}s | حد ضرر روزانه: {u['daily_loss_limit']}$\n"
-            f"موتور اصلی شروع ترید: {'🎯 Silent Sniper + AI (اجرای روی حساب Pocket Option، با AI Gate)' if (u.get('main_engine') or 'sniper') == 'sniper' else 'موتور کلاسیک (همان مسیر قبلی دمو/واقعی)'}\n"
-            f"حد نصاب اطمینان: {u['min_confidence']}٪\n"
+            "⚙️ تنظیمات اسکن و ترید خودکار\n"
+            "دکمه «شروع ترید خودکار» همیشه روش را می‌پرسد: 🎯 ستاپ یا 🤖 هوش مصنوعی؛ "
+            "تریدها روی حساب انتخابی شما (💳 حساب اجرا و موجودی) ثبت می‌شوند.\n"
             f"حداقل payout برای اسکن/ترید: {('≥' + str(pay_now) + '٪') if pay_now else 'همه ارزها'}",
             reply_markup=kb)
-
-    elif d == "set_engine":
-        _new = "classic" if (u.get("main_engine") or "sniper") == "sniper" else "sniper"
-        storage.update_user(chat_id, main_engine=_new)
-        await safe_edit(q,
-            "✅ موتور اصلی دکمه «شروع ترید خودکار» به‌روز شد: " +
-            ("🎯 Silent Sniper + 🤖 AI\nهمه تریدهای خودکار از تحلیل اسنایپر می‌آیند و نظر AI هم در تصمیم ورود لحاظ می‌شود (روی حساب انتخابی شما در Pocket Option ثبت می‌شود)."
-             if _new == "sniper" else
-             "موتور کلاسیک\nدکمه شروع ترید همان مسیر قبلی (دمو پیش‌فرض؛ واقعی فقط با CONFIRM_REAL) را اجرا می‌کند.") +
-            "\nاگر ترید خودکاری در حال اجراست، برای اعمال از دکمه اصلی متوقف و دوباره شروع کن.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⚙️ تنظیمات", callback_data="settings"),
-                 InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")]]))
 
     elif d.startswith("pay_"):
         storage.update_user(chat_id, min_payout=int(d.split("_")[1]))
         await safe_edit(q, "✅ فیلتر payout به‌روز شد. اسکن بعدی فقط ارزهای بالاتر از این درصد را بررسی می‌کند.",
                         reply_markup=main_menu(storage.get_user(chat_id)))
-
-    elif d.startswith("amt_"):
-        delta = 0.5 if d == "amt_up" else -0.5
-        storage.update_user(chat_id, amount=max(0.5, round(u["amount"] + delta, 2)))
-        await safe_edit(q, "✅ مبلغ به‌روز شد.", reply_markup=main_menu(storage.get_user(chat_id)))
-
-    elif d.startswith("dur_"):
-        storage.update_user(chat_id, duration=int(d.split("_")[1]))
-        await safe_edit(q, "✅ مدت به‌روز شد.", reply_markup=main_menu(storage.get_user(chat_id)))
 
     elif d.startswith("sniper_") or d.startswith("exec_"):
         if d == "sniper_panel":
@@ -2275,25 +2161,6 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     step = ctx.user_data.get("step")
     chat_id = update.effective_chat.id
     text = update.message.text.strip()
-
-    if text == "CONFIRM_REAL":
-        u = storage.get_user(chat_id)
-        if u["is_demo"]:
-            await update.message.reply_text("الان در حالت دمو هستی؛ برای ترید واقعی اول از دکمه تغییر اکانت REAL را تأیید کن.",
-                                            reply_markup=main_menu(u))
-        elif not _creds_for(u, False)["ssid"]:
-            await update.message.reply_text(
-                "اول فریم auth اکانت واقعی را بفرست (از صفحه ترید واقعی با دکمه «اضافه کردن اکانت») "
-                "و با دکمه «💰 بالانس» تستش کن؛ بعد CONFIRM_REAL را بفرست.",
-                reply_markup=main_menu(u))
-        elif chat_id in tasks and not tasks[chat_id].done():
-            await update.message.reply_text("ترید خودکار واقعی همین حالا در حال اجراست.", reply_markup=main_menu(u))
-        else:
-            storage.update_user(chat_id, auto_trade=1)
-            tasks[chat_id] = asyncio.create_task(trade_loop(chat_id, ctx.application))
-            await update.message.reply_text("🔴 ترید خودکار واقعی شروع شد. مراقب سرمایه‌ات باش!",
-                                            reply_markup=main_menu(storage.get_user(chat_id)))
-        return
 
     if step in ("ai_model_google", "ai_model_openrouter"):
         prov = "google" if step == "ai_model_google" else "openrouter"

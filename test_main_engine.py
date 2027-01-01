@@ -67,7 +67,8 @@ class MainEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("ستاپ Sniper" in t for t in texts), texts)
         storage.update_user(self.chat, main_engine="classic")
         texts = self.menu_button_texts(storage.get_user(self.chat))
-        self.assertTrue(any("موتور کلاسیک" in t for t in texts), texts)
+        self.assertTrue(any("ستاپ Sniper" in t for t in texts), texts)
+        self.assertFalse(any("کلاسیک" in t for t in texts), texts)
 
     async def test_main_start_shows_mode_choice(self):
         t, kb = await self.press("toggle_auto")
@@ -104,26 +105,25 @@ class MainEngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("متوقف شد", t2)
             self.assertEqual(storage.get_user(self.chat)["sniper_enabled"], 0)
 
-    async def test_main_start_classic_engine(self):
+    async def test_main_start_ignores_stored_classic(self):
         storage.update_user(self.chat, main_engine="classic", is_demo=1)
+        t, kb = await self.press("toggle_auto")
+        await asyncio.sleep(0)
+        self.assertIn("با کدام روش ترید کنم؟", t)
+        datas = [b.callback_data for row in kb.inline_keyboard for b in row]
+        self.assertIn("mode_setup", datas)
+        self.assertIn("mode_ai", datas)
+        self.assertEqual(storage.get_user(self.chat)["auto_trade"], 0)
+        self.assertNotIn(self.chat, self.bot.tasks)
 
-        async def fake_trade_loop(chat_id, app):
-            await asyncio.sleep(3600)
 
-        with mock.patch.object(self.bot, "trade_loop", fake_trade_loop):
-            t, _ = await self.press("toggle_auto")
-            await asyncio.sleep(0)
-            self.assertEqual(storage.get_user(self.chat)["auto_trade"], 1)
-            self.assertIn(self.chat, self.bot.tasks)
-            t2, _ = await self.press("toggle_auto")
-            await asyncio.sleep(0)
-            self.assertIn("متوقف شد", t2)
+    async def test_settings_no_engine_toggle(self):
+        t, kb = await self.press("settings")
+        await asyncio.sleep(0)
+        datas = [b.callback_data for row in kb.inline_keyboard for b in row]
+        self.assertNotIn("set_engine", datas)
+        self.assertNotIn("کلاسیک", t)
 
-    async def test_set_engine_toggle(self):
-        t, _ = await self.press("set_engine")
-        self.assertEqual(storage.get_user(self.chat)["main_engine"], "classic")
-        t, _ = await self.press("set_engine")
-        self.assertEqual(storage.get_user(self.chat)["main_engine"], "sniper")
 
     async def _open_with_ai(self, chat, ai_verdict):
         from test_silent_sniper import make_m1_setup1, htf_series
