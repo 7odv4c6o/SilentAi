@@ -255,6 +255,55 @@ class CheckedFeedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(full.calls, n1)  # داده کافی کش می‌شود
 
 
+
+
+class HistoryFixTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        storage.DB_PATH = os.path.join(self.tmp.name, "test.db")
+        storage.init_db()
+        import bot
+        self.bot = bot
+        self.chat = 993888
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    def test_history_offset_scales_with_timeframe(self):
+        from pocket_client import _history_offset
+        self.assertEqual(_history_offset(60, 60), 9000)          # رفتار قبلی M1 حفظ شد
+        self.assertGreaterEqual(_history_offset(420, 300), 420 * 300)
+        self.assertGreaterEqual(_history_offset(420, 900), 420 * 900)
+        self.assertLessEqual(_history_offset(100000, 900), 45 * 86400)
+
+    def test_feed_shows_candle_counts_when_data_low(self):
+        collected = {"duration": 8.0, "universe": 1, "aligned": 0, "scans": [],
+                     "checked": [{"asset": "EURUSD_otc", "payout": 92, "t5": None, "t15": None,
+                                  "n5": 42, "n15": 10, "why5": "داده کم (42 کندل)",
+                                  "why15": "داده کم (10 کندل)", "aligned": False}]}
+        feed = self.bot._sniper_feed_text(collected, storage.get_user(self.chat))
+        self.assertIn("42 کندل", feed)
+        self.assertIn("10 کندل", feed)
+
+    def test_trend_why_insufficient(self):
+        import silent_sniper as ss
+        from test_silent_sniper import htf_series
+        t = ss.trend_for(htf_series(300, count=50), "M5")
+        self.assertIsNone(t["direction"])
+        self.assertEqual(self.bot._trend_why(t, 50), "داده کم (50 کندل)")
+
+    async def test_htf_trends_attaches_counts(self):
+        from test_silent_sniper import htf_series
+
+        class FullClient:
+            async def get_candles(self, asset, tf=60, count=60, min_count=None, wait_seconds=8):
+                return htf_series(tf, count=300)[-count:] if count <= 300 else htf_series(tf, count=300)
+
+        t5, t15 = await self.bot._htf_trends(FullClient(), "EURUSD_otc", {})
+        self.assertGreaterEqual(t5.get("_n", 0), 215)
+        self.assertGreaterEqual(t15.get("_n", 0), 215)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
 

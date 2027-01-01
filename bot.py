@@ -336,6 +336,22 @@ async def _feed_send(app, chat_id: int, kind: str, text: str):
         d.pop("feed_msg", None)  # پیام پاک/نامعتبر شد؛ دفعه بعد دوباره ساخته می‌شود
 
 
+def _trend_why(t: dict, n) -> str:
+    if not t or t.get("direction"):
+        return ""
+    if n is not None and int(n) < 215:
+        return f"داده کم ({int(n)} کندل)"
+    checks = t.get("checks") or {}
+    bull, bear = checks.get("bullish") or {}, checks.get("bearish") or {}
+    side = bull if sum(1 for v in bull.values() if v) >= sum(1 for v in bear.values() if v) else bear
+    labels = {"ema50>ema200": "EMA50≤EMA200", "ema50<ema200": "EMA50≥EMA200",
+              "price>ema50": "قیمت≤EMA50", "price<ema50": "قیمت≥EMA50",
+              "ema50_slope_up": "شیب EMA50", "ema50_slope_down": "شیب EMA50",
+              "HH+HL": "ساختار", "LH+LL": "ساختار", "adx>20": "ADX≤20"}
+    failed = [labels.get(k, k) for k, v in side.items() if not v]
+    return "، ".join(failed[:3]) or "شرایط روند کامل نیست"
+
+
 def _sniper_feed_text(collected: dict, u: dict, opened_tid=None) -> str:
     lines = [f"📡 پایش زنده — ستاپ Sniper | {_fmt_ts(time.time())}",
              f"⚡ سطح: {_level_cfg(u)[2]} | ⏱ مدت اسکن قبلی: {collected.get('duration')}s | "
@@ -366,8 +382,13 @@ def _sniper_feed_text(collected: dict, u: dict, opened_tid=None) -> str:
             elif c.get("error"):
                 lines.append(f"• {_asset_display(c.get('asset', ''))}: خطا در دریافت داده/تحلیل این ارز")
             else:
+                _why = ""
+                if not c.get("t5") and c.get("why5"):
+                    _why += f" [M5: {c['why5']}]"
+                if not c.get("t15") and c.get("why15"):
+                    _why += f" [M15: {c['why15']}]"
                 lines.append(f"• {_asset_display(c.get('asset', ''))}: روند M5 ‏{c.get('t5') or '—'} | "
-                             f"M15 ‏{c.get('t15') or '—'} | هم‌جهت نیست — اسکن M1 نشد")
+                             f"M15 ‏{c.get('t15') or '—'} | هم‌جهت نیست — اسکن M1 نشد{_why}")
     elif scans_by_asset:
         for sc in sorted(scans_by_asset.values(), key=lambda s: (s["analysis"].get("score") or 0), reverse=True)[:8]:
             res = sc.get("analysis") or {}
@@ -498,12 +519,14 @@ async def _htf_trends(client, asset, cache):
     ent = cache.get(asset)
     if ent and ent.get("expires", 0) > now:
         return ent["t5"], ent["t15"]
-    m5_all = await client.get_candles(asset, 300, 420, min_count=215, wait_seconds=4)
-    m15_all = await client.get_candles(asset, 900, 420, min_count=215, wait_seconds=4)
+    m5_all = await client.get_candles(asset, 300, 420, min_count=215, wait_seconds=8)
+    m15_all = await client.get_candles(asset, 900, 420, min_count=215, wait_seconds=8)
     c5 = m5_all[:-1] if len(m5_all) > 1 else m5_all
     c15 = m15_all[:-1] if len(m15_all) > 1 else m15_all
     t5 = sniper.trend_for(c5, "M5")
     t15 = sniper.trend_for(c15, "M15")
+    t5["_n"] = len(c5)
+    t15["_n"] = len(c15)
 
     def _exp(cs, tf):
         if cs and cs[-1].get("time"):
@@ -550,10 +573,14 @@ async def _sniper_collect(client, u, cache):
     async def _one(item):
         async with sem:
             entry = {"asset": item["asset"], "payout": item.get("payout", 0),
-                     "t5": None, "t15": None, "aligned": False}
+                     "t5": None, "t15": None, "aligned": False,
+                     "n5": None, "n15": None, "why5": "", "why15": ""}
             try:
                 t5, t15 = await _htf_trends(client, item["asset"], cache)
                 entry["t5"], entry["t15"] = t5.get("direction"), t15.get("direction")
+                entry["n5"], entry["n15"] = t5.get("_n"), t15.get("_n")
+                entry["why5"] = _trend_why(t5, entry["n5"])
+                entry["why15"] = _trend_why(t15, entry["n15"])
                 _dir, _ok, *_rest = sniper._trend_gate(t5.get("direction"), t15.get("direction"), _tmode)
                 entry["aligned"] = bool(_ok)
                 if not _ok:

@@ -167,6 +167,11 @@ def parse_auth_frame(text: str) -> dict:
 
 
 
+def _history_offset(count: int, timeframe: int) -> int:
+    """پنجره تاریخچه برحسب ثانیه: count کندل از این تایم‌فریم + حاشیه امن (کف ۹۰۰۰، سقف ۴۵ روز)."""
+    return min(45 * 86400, max(9000, int(count) * int(timeframe) + 10 * int(timeframe)))
+
+
 class PocketClient:
     def __init__(self, ssid: str = "", uid: int = 0, is_demo: bool = True, assets=None,
                  dialect: str = "session", lang: str = "en", auth_url: str = "",
@@ -193,7 +198,7 @@ class PocketClient:
         self.simulation = not bool(self.ssid and self.uid)
         self._balances: dict[bool, decimal.Decimal] = {}
         self._balance_times: dict[bool, float] = {}
-        self._history_requested: set[tuple[str, int]] = set()
+        self._history_requested: dict[tuple[str, int], float] = {}
         self._subscribed: set[tuple[str, int]] = set()
         self._catalog_cache: list[dict] = []
         self._catalog_time: float = 0
@@ -537,8 +542,8 @@ class PocketClient:
 
         now = int(time.time())
         anchor = (now // int(timeframe)) * int(timeframe)
-        # offset در سرور = تعداد کندل/پنجره درخواستی؛ بزرگ‌تر یعنی تاریخچه بیشتر (با سقف امن)
-        offset = min(45000, max(9000, int(count) * 20))
+        # offset پنجره زمانی (ثانیه) است: برای count کندل در این تایم‌فریم، به اندازه کافی بزرگ باشد
+        offset = _history_offset(int(count), int(timeframe))
         req = LoadHistoryPeriodRequest(
             asset=asset_enum,
             index=int(time.time() * 100),
@@ -665,8 +670,9 @@ class PocketClient:
             candles = await self._read_candles(asset_enum, timeframe, count)
             key = (str(asset_enum), int(timeframe))
             need = int(min_count) if min_count is not None else int(count)
-            if len(candles) < need and key not in self._history_requested:
-                self._history_requested.add(key)
+            _last_req = float(self._history_requested.get(key, 0) or 0)
+            if len(candles) < need and time.time() - _last_req > 45:
+                self._history_requested[key] = time.time()
                 try:
                     await self._request_history(asset_enum, timeframe, count)
                 except Exception as e:
