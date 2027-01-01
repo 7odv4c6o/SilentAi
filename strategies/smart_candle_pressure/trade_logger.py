@@ -30,7 +30,7 @@ def format_smart_signal(*, asset, display, direction, score, buy_p, sell_p,
     arrow = "🟢" if direction == "CALL" else "🔴"
     src_fa = "حجم واقعی" if pressure_source == "real" else "تخمینی از روی تیک‌های قیمت"
     lines = [
-        "🔥 SMART CANDLE PRESSURE V1",
+        "🔥 SMART CANDLE PRESSURE V2",
         "━━━━━━━━━━━━━━━━",
         f"💱 نماد: {display} ({asset})",
         f"{arrow} جهت: {direction}",

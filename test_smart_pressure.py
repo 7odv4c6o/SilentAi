@@ -119,7 +119,7 @@ class PureLogicTests(unittest.TestCase):
         strat = SmartCandlePressure(cfg)
         closed = _closed_series()
         op = closed[-1]["close"]
-        dec = _decide(SmartCandleConfig(min_score=70), _bullish_ticks(op), op, op + 0.003, op - 0.0001,
+        dec = _decide(SmartCandleConfig(min_score=70, expiry_mode="same_candle"), _bullish_ticks(op), op, op + 0.003, op - 0.0001,
                       op + 0.0026, closed)
         for k in FEATURE_NAMES:
             self.assertIn(k, dec.features)
@@ -154,7 +154,7 @@ class StrategyDecisionTests(unittest.TestCase):
         op = closed[-1]["close"]
         ticks = _bullish_ticks(op)
         cur = ticks[-1]["price"]
-        dec = _decide(SmartCandleConfig(min_score=70), ticks, op, cur, op - 0.0001, cur, closed)
+        dec = _decide(SmartCandleConfig(min_score=70, expiry_mode="same_candle"), ticks, op, cur, op - 0.0001, cur, closed)
         self.assertEqual(dec.action, "CALL", dec.reasons)
         self.assertEqual(dec.duration, 37)  # ۶۰-۲۲-۱ سرِ کندل
 
@@ -163,7 +163,7 @@ class StrategyDecisionTests(unittest.TestCase):
         op = closed[-1]["close"]
         ticks = [{"ts": BASE + s, "price": op - s * 0.00012} for s in range(23)]
         cur = ticks[-1]["price"]
-        dec = _decide(SmartCandleConfig(min_score=70), ticks, op, op + 0.0001, cur, cur, closed,
+        dec = _decide(SmartCandleConfig(min_score=70, expiry_mode="same_candle"), ticks, op, op + 0.0001, cur, cur, closed,
                       m5="PUT", m15="PUT")
         self.assertEqual(dec.action, "PUT", dec.reasons)
 
@@ -171,18 +171,18 @@ class StrategyDecisionTests(unittest.TestCase):
         closed = _closed_series()
         op = closed[-1]["close"]
         ticks = [{"ts": BASE + s, "price": op + (0.00001 if s % 2 else -0.00001)} for s in range(23)]
-        dec = _decide(SmartCandleConfig(min_score=70), ticks, op, op + 0.00002, op - 0.00002, op, closed,
+        dec = _decide(SmartCandleConfig(min_score=70, expiry_mode="same_candle"), ticks, op, op + 0.00002, op - 0.00002, op, closed,
                       m5=None, m15=None)
         self.assertEqual(dec.action, "NO_TRADE")
 
     def test_late_in_candle_no_trade(self):
         closed = _closed_series()
         op = closed[-1]["close"]
-        ticks = _bullish_ticks(op, secs=46, step=0.00006)
+        ticks = _bullish_ticks(op, secs=56, step=0.00006)
         cur = ticks[-1]["price"]
-        dec = _decide(SmartCandleConfig(min_score=70), ticks, op, cur, op - 0.0001, cur, closed, now_off=45)
+        dec = _decide(SmartCandleConfig(min_score=70, expiry_mode="same_candle"), ticks, op, cur, op - 0.0001, cur, closed, now_off=55)
         self.assertEqual(dec.action, "NO_TRADE")
-        self.assertTrue(any("پنجره" in r for r in dec.reasons), dec.reasons)
+        self.assertTrue(any(("فرصت" in r) or ("باقی‌مانده" in r) or ("انقضا" in r) for r in dec.reasons), dec.reasons)
 
 
 class BacktestTests(unittest.TestCase):
@@ -220,6 +220,9 @@ class BotPanelTests(unittest.IsolatedAsyncioTestCase):
         self.chat = 606060
         import bot
         self.bot = bot
+        self._old_data_dir = bot._SMART_DATA_DIR
+        bot._SMART_DATA_DIR = os.path.join(self.tmp, "data")
+        os.makedirs(bot._SMART_DATA_DIR, exist_ok=True)
         storage.get_user(self.chat)
 
     async def asyncTearDown(self):
@@ -227,6 +230,7 @@ class BotPanelTests(unittest.IsolatedAsyncioTestCase):
             t = d.pop(self.chat, None)
             if t and not t.done():
                 t.cancel()
+        self.bot._SMART_DATA_DIR = getattr(self, "_old_data_dir", self.bot._SMART_DATA_DIR)
         self.tmp_obj = None
 
     async def press(self, data):
@@ -266,8 +270,7 @@ class BotPanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_expiry_cycle_and_kill_switch(self):
         await self.press("smart_expiry")
         cfg = self.bot._smart_cfg(self.chat)
-        self.assertEqual(cfg.expiry_mode, "fixed")
-        self.assertEqual(cfg.expiry_fixed_sec, 60)
+        self.assertEqual(cfg.expiry_mode, "same_candle")  # hybrid -> same_candle
         await self.press("smart_kill")
         self.assertTrue(self.bot._smart_cfg(self.chat).kill_switch)
         t, _kb = await self.press("smart_start")

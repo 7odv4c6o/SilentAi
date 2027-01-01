@@ -92,11 +92,12 @@ def _report(trades, skipped_n):
 
 
 class TickBacktester:
-    def __init__(self, cfg=None):
+    def __init__(self, cfg=None, predictor=None):
         self.cfg = cfg or SmartCandleConfig()
+        self.predictor = predictor
         self.strategy = SmartCandlePressure(self.cfg)
 
-    def run(self, ticks=None, path=None, analysis_seconds=ANALYSIS_SECONDS):
+    def run(self, ticks=None, path=None, analysis_seconds=ANALYSIS_SECONDS, predictor=None):
         if ticks is None and path:
             ticks = load_ticks(path)
         ticks = ticks or []
@@ -130,7 +131,16 @@ class TickBacktester:
         for lst in per_asset.values():
             lst.sort(key=lambda x: x[0])
 
-        cfg = self.cfg
+        cfg = SmartCandleConfig.from_dict(self.cfg.to_dict())
+        _pred = predictor if predictor is not None else self.predictor
+        if _pred is None:
+            # بدون مدل احتمالی معتبر، بازپخش روی رفتار قانونی V1 انجام می‌شود
+            # (پروفایل ثابت + انقضای سر کندل) تا مقایسهٔ قبل/بعد منصفانه بماند.
+            cfg.ai_auto_analysis = False
+            cfg.ai_auto_entry = False
+            cfg.ai_auto_expiration = False
+            cfg.expiry_mode = "same_candle"
+        strategy = SmartCandlePressure(cfg)
         results = {int(s): [] for s in analysis_seconds}
         skipped = {int(s): 0 for s in analysis_seconds}
 
@@ -155,20 +165,28 @@ class TickBacktester:
                 last = upto[-1]
                 tick_hist = [{"ts": float(r["ts"]), "price": float(r["price"])}
                              for r in g if c_open <= float(r["ts"]) <= float(last["ts"])]
-                dec = self.strategy.decide(
+                dec = strategy.decide(
                     asset=asset, candle_open_time=c_open, timeframe_sec=60,
                     open_price=open_price,
                     high=max(float(r["high"]) for r in upto),
                     low=min(float(r["low"]) for r in upto),
                     current_price=float(last["price"]), ticks=tick_hist,
                     closed_candles=closed_hist, payout_pct=last.get("payout"),
-                    m5_dir=None, m15_dir=None, now_ts=float(last["ts"]))
+                    m5_dir=None, m15_dir=None, now_ts=float(last["ts"]),
+                    predictor=_pred)
                 if dec.action == "NO_TRADE":
                     skipped[sec] += 1
                     continue
                 entry_rec = next((r for r in g if float(r["ts"]) >= target_ts + float(cfg.execution_delay_sec or 0.0)), last)
                 entry_price = float(entry_rec["price"])
-                if cfg.expiry_mode == "fixed":
+                if dec.duration is not None and int(dec.duration) != 60 - sec - int(cfg.execution_delay_sec or 0) and cfg.expiry_mode not in ("same_candle", "fixed"):
+                    out_rec = next((r for r in g if float(r["ts"]) >= float(entry_rec["ts"]) + float(dec.duration)), None)
+                    if out_rec is None:
+                        skipped[sec] += 1
+                        continue
+                    outcome_price = float(out_rec["price"])
+                    duration = int(dec.duration)
+                elif cfg.expiry_mode == "fixed":
                     out_rec = next((r for r in g if float(r["ts"]) >= float(entry_rec["ts"]) + float(cfg.expiry_fixed_sec or 60)), None)
                     if out_rec is None:
                         skipped[sec] += 1
