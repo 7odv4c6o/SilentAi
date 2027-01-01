@@ -2,3 +2,4 @@ python-telegram-bot>=21.0
 python-dotenv>=1.0
 # کتابخانه غیررسمی Pocket Option — اگر نصب نشد، ربات در حالت شبیه‌سازی کار می‌کند
 pocket-option>=0.4.0
+# optional (ML prediction in Smart Candle Pressure): scikit-learn

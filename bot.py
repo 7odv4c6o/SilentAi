@@ -19,6 +19,16 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 
 import ai_client as aiclient
 import silent_sniper as sniper
+import json
+
+from strategies.smart_candle_pressure.config import (SmartCandleConfig, EXPIRY_CYCLE,
+    MIN_SCORE_CYCLE, MIN_PRESSURE_CYCLE, MIN_DIFF_CYCLE, MIN_PAYOUT_CYCLE)
+from strategies.smart_candle_pressure.strategy import SmartCandlePressure
+from strategies.smart_candle_pressure.risk_manager import SmartRiskManager
+from strategies.smart_candle_pressure.tick_recorder import TickRecorder
+from strategies.smart_candle_pressure.trade_logger import DecisionLogger, format_smart_signal
+from strategies.smart_candle_pressure.prediction_model import SampleRecorder
+from strategies.smart_candle_pressure.backtester import TickBacktester
 import storage
 from analysis import analyze
 from pocket_client import PocketClient, parse_auth_frame
@@ -32,6 +42,8 @@ tasks: dict[int, asyncio.Task] = {}
 sniper_tasks: dict[int, asyncio.Task] = {}
 sniper_last: dict[int, dict] = {}
 ai_tasks: dict[int, asyncio.Task] = {}
+smart_tasks: dict[int, asyncio.Task] = {}
+smart_last: dict[int, dict] = {}
 _sniper_quiet_stop: set[int] = set()
 _backtest_running: set[int] = set()
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
@@ -114,7 +126,7 @@ def main_menu(user: dict) -> InlineKeyboardMarkup:
     _cid = user.get("chat_id")
     _running = bool(_cid and ((_cid in tasks and not tasks[_cid].done()) or
                               (_cid in sniper_tasks and not sniper_tasks[_cid].done()) or
-                              (_cid in ai_tasks and not ai_tasks[_cid].done())) or user.get("auto_trade"))
+                              (_cid in ai_tasks and not ai_tasks[_cid].done()) or (_cid in smart_tasks and not smart_tasks[_cid].done())) or user.get("auto_trade"))
     if _running:
         auto = "⏸ توقف ترید خودکار"
     elif (user.get("trade_mode") or "setup") == "ai":
@@ -123,6 +135,8 @@ def main_menu(user: dict) -> InlineKeyboardMarkup:
         auto = "▶️ شروع ترید خودکار (🎯 ستاپ Sniper)"
     kb = [
         [InlineKeyboardButton(auto, callback_data="toggle_auto")],
+        [InlineKeyboardButton(f"⏰ تایم شناور سرِ کندل: {'✅ روشن' if int(user.get('timed_entry', 1) or 0) else '❌ خاموش'} ↻", callback_data="timed_toggle")],
+        [InlineKeyboardButton("📡 تحلیل زنده", callback_data="live_screen")],
         [InlineKeyboardButton(f"🔄 اکانت فعلی: {mode} — تغییر", callback_data="switch_mode")],
         [InlineKeyboardButton("📊 آمار (سود/ضرر/وین‌ریت)", callback_data="stats"),
          InlineKeyboardButton("📈 آمار به تفکیک ارز", callback_data="stats_asset")],
@@ -132,6 +146,7 @@ def main_menu(user: dict) -> InlineKeyboardMarkup:
          InlineKeyboardButton("➕ اضافه کردن اکانت (SSID)", callback_data="add_account")],
         [InlineKeyboardButton("🎯 Silent Sniper V1", callback_data="sniper_panel")],
         [InlineKeyboardButton("🤖 هوش مصنوعی — تحلیل سیگنال (AI)", callback_data="ai_panel")],
+        [InlineKeyboardButton("🔥 Smart Candle Pressure", callback_data="smart_panel")],
         [InlineKeyboardButton("⚙️ تنظیمات", callback_data="settings")],
     ]
     return InlineKeyboardMarkup(kb)
@@ -213,8 +228,6 @@ def _sniper_settings_keyboard(u: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(f"⚡ سطح تحلیل: {_level_cfg(u)[2]} ↻", callback_data="sniper_level")],
         [InlineKeyboardButton(f"📡 پایش زنده روی هر ارز: {'✅ روشن' if int(u.get('live_feed', 1) or 0) else '❌ خاموش'} ↻",
                               callback_data="sniper_feed")],
-        [InlineKeyboardButton(f"⏰ ورود دقیق سرِ کندل (Auto-close): {'✅ روشن' if int(u.get('timed_entry', 1) or 0) else '❌ خاموش'} ↻",
-                              callback_data="sniper_timed")],
         [InlineKeyboardButton("🔍 تحلیل لحظه‌ای بازار", callback_data="sniper_scan")],
         [InlineKeyboardButton("🎯 پنل استراتژی", callback_data="sniper_panel"),
          InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
@@ -252,13 +265,13 @@ def _signal_keyboard(closed: bool = False) -> InlineKeyboardMarkup:
 # ---------- پایش زنده (نمایش لحظه‌ای تحلیل روی هر ارز) ----------
 async def _feed_send(app, chat_id: int, kind: str, text: str):
     """پیام پایش زنده: بار اول ساخته می‌شود، دفعات بعد همان پیام ویرایش می‌شود (بدون اسپم)."""
-    store = sniper_last if kind == "sniper" else ai_last
+    store = {"sniper": sniper_last, "ai": ai_last, "smart": smart_last}.get(kind, ai_last)
     d = store.setdefault(chat_id, {})
     if d.get("feed_text") == text:
         return
     d["feed_text"] = text
     u = storage.get_user(chat_id)
-    kb = _sniper_keyboard(u) if kind == "sniper" else _ai_keyboard(u)
+    kb = (_smart_keyboard(u, _smart_cfg(chat_id)) if kind == "smart" else (_sniper_keyboard(u) if kind == "sniper" else _ai_keyboard(u)))
     try:
         if d.get("feed_msg"):
             await app.bot.edit_message_text(text, chat_id=chat_id, message_id=d["feed_msg"], reply_markup=kb)
@@ -283,6 +296,494 @@ def _trend_why(t: dict, n) -> str:
               "HH+HL": "ساختار", "LH+LL": "ساختار", "adx>20": "ADX≤20"}
     failed = [labels.get(k, k) for k, v in side.items() if not v]
     return "، ".join(failed[:3]) or "شرایط روند کامل نیست"
+
+
+def _live_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 به‌روزرسانی", callback_data="live_refresh"),
+         InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
+    ])
+
+
+# ---------- Smart Candle Pressure V1 ----------
+_SMART_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+_SMART_TIMING_FA = {"fast": "سریع", "balanced": "متعادل", "conservative": "محافظه‌کار"}
+
+
+def _smart_cfg(chat_id: int) -> SmartCandleConfig:
+    try:
+        raw = storage.get_user(chat_id).get("smart_cfg") or "{}"
+        return SmartCandleConfig.from_dict(json.loads(raw))
+    except Exception:
+        return SmartCandleConfig()
+
+
+def _smart_save_cfg(chat_id: int, cfg: SmartCandleConfig):
+    storage.update_user(chat_id, smart_cfg=json.dumps(cfg.to_dict(), ensure_ascii=False))
+
+
+def _smart_cycle(cur, seq):
+    return seq[(seq.index(cur) + 1) % len(seq)] if cur in seq else seq[0]
+
+
+def _smart_today_pnl(chat_id: int):
+    lt = time.localtime()
+    day0 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    trades = [t for t in storage.paper_trades(chat_id, limit=500)
+              if t.get("setup") == "smart_pressure" and t.get("result") in ("win", "loss", "draw")
+              and float(t.get("entry_time") or 0) >= day0]
+    return len(trades), round(sum(float(t.get("profit") or 0) for t in trades), 2)
+
+
+def _smart_expiry_label(cfg) -> str:
+    return "سرِ کندل" if cfg.expiry_mode == "same_candle" else f"{int(cfg.expiry_fixed_sec)} ثانیه ثابت"
+
+
+def _smart_keyboard(u: dict, cfg: SmartCandleConfig) -> InlineKeyboardMarkup:
+    _prof = _SMART_TIMING_FA.get(cfg.timing_profile, cfg.timing_profile)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶️ شروع تحلیل", callback_data="smart_start"),
+         InlineKeyboardButton("⏹ توقف تحلیل", callback_data="smart_stop")],
+        [InlineKeyboardButton("📊 تحلیل زنده", callback_data="smart_live")],
+        [InlineKeyboardButton("🟢 فشار خریداران", callback_data="smart_buy"),
+         InlineKeyboardButton("🔴 فشار فروشندگان", callback_data="smart_sell")],
+        [InlineKeyboardButton(f"⏱ زمان تحلیل: {_prof} ↻", callback_data="smart_timing"),
+         InlineKeyboardButton(f"⌛ انقضا: {_smart_expiry_label(cfg)} ↻", callback_data="smart_expiry")],
+        [InlineKeyboardButton(f"🎯 حداقل امتیاز ورود: {int(cfg.min_score)} ↻", callback_data="smart_minscore"),
+         InlineKeyboardButton("🧠 تنظیمات هوش مصنوعی", callback_data="smart_ai")],
+        [InlineKeyboardButton("🛡️ مدیریت ریسک", callback_data="smart_risk"),
+         InlineKeyboardButton("📈 آمار عملکرد", callback_data="smart_stats")],
+        [InlineKeyboardButton("📋 تاریخچه معاملات", callback_data="smart_history"),
+         InlineKeyboardButton("🧪 بک‌تست", callback_data="smart_backtest")],
+        [InlineKeyboardButton("⚙️ تنظیمات پیشرفته", callback_data="smart_adv")],
+        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
+    ])
+
+
+def _smart_panel_text(chat_id: int, u: dict, cfg: SmartCandleConfig) -> str:
+    running = chat_id in smart_tasks and not smart_tasks[chat_id].done()
+    last = smart_last.get(chat_id, {}) or {}
+    bal = last.get("exec_balance")
+    _tn, _tpnl = _smart_today_pnl(chat_id)
+    _st = "🟢 در حال تحلیل داخل کندل" if running else "🔴 متوقف"
+    return (
+        "🔥 Smart Candle Pressure V1\n"
+        "━━━━━━━━━━━━━━━━\n"
+        f"وضعیت: {_st}\n"
+        f"💳 حساب اجرا: {'🔴 واقعی' if (u.get('exec_account') or 'demo') == 'real' else '🟢 دمو'} | "
+        f"موجودی: {f'{float(bal):.2f}$' if bal is not None else '-'}\n"
+        f"⏱ پروفایل زمان تحلیل: {_SMART_TIMING_FA.get(cfg.timing_profile, cfg.timing_profile)} | "
+        f"⌛ انقضا: {_smart_expiry_label(cfg)}\n"
+        f"🎯 حداقل امتیاز: {int(cfg.min_score)} | اختلاف لازم: {int(cfg.min_score_diff)} | "
+        f"حداقل فشار: {float(cfg.min_pressure):g}٪\n"
+        f"💰 مبلغ هر ترید: {float(cfg.amount_pct):g}٪ موجودی | سقف ضرر روزانه: {float(cfg.max_daily_loss_pct):g}٪\n"
+        f"🛑 کیل سوییچ: {'⛔ فعال (ترید ممنوع)' if cfg.kill_switch else '✅ غیرفعال'}\n"
+        f"📅 امروز: {_tn} ترید بسته | سود/ضرر: {_tpnl:+.2f}$\n"
+        f"آخرین وضعیت: {last.get('status') or '-'}\n"
+        "━━━━━━━━━━━━━━━━\n"
+        "تحلیل روی کندل زندهٔ M1 انجام می‌شود؛ فشار از تیک‌های قیمت تخمین زده می‌شود "
+        "(حجم واقعی و دفتر سفارشات در API بروکر در دسترس نیست)."
+    )
+
+
+def _smart_risk_keyboard(cfg: SmartCandleConfig) -> InlineKeyboardMarkup:
+    _ks = "⛔ کیل سوییچ فعال است" if cfg.kill_switch else "🛑 فعال‌کردن کیل سوییچ"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(_ks, callback_data="smart_kill")],
+        [InlineKeyboardButton("🔥 پنل Smart", callback_data="smart_panel")],
+        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
+    ])
+
+
+def _smart_risk_text(cfg: SmartCandleConfig) -> str:
+    return (
+        "🛡️ مدیریت ریسک — Smart Candle Pressure\n"
+        "━━━━━━━━━━━━━━━━\n"
+        f"مبلغ هر ترید: {float(cfg.amount_pct):g}٪ موجودی حساب\n"
+        f"سقف ضرر روزانه: {float(cfg.max_daily_loss_pct):g}٪\n"
+        f"حداکثر باخت پیاپی: {int(cfg.max_consecutive_losses)}\n"
+        f"کول‌داون بعد از باخت: {int(cfg.cooldown_after_loss_sec)} ثانیه\n"
+        "معاملات هم‌زمان: حداکثر ۱ | مارتینگل و جبران ضرر: غیرفعال\n"
+        f"🛑 کیل سوییچ: {'⛔ فعال — هیچ تریدی ثبت نمی‌شود' if cfg.kill_switch else '✅ غیرفعال'}"
+    )
+
+
+def _smart_adv_keyboard(cfg: SmartCandleConfig) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"💸 حداقل Payout: {int(cfg.min_payout)}٪ ↻", callback_data="smart_adv_payout")],
+        [InlineKeyboardButton(f"📊 حداقل فشار ورود: {float(cfg.min_pressure):g}٪ ↻", callback_data="smart_adv_pressure")],
+        [InlineKeyboardButton(f"🎯 اختلاف امتیاز لازم: {int(cfg.min_score_diff)} ↻", callback_data="smart_adv_diff")],
+        [InlineKeyboardButton("🔥 پنل Smart", callback_data="smart_panel")],
+        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
+    ])
+
+
+def _smart_adv_text(cfg: SmartCandleConfig) -> str:
+    return (
+        "⚙️ تنظیمات پیشرفته — Smart Candle Pressure\n"
+        "━━━━━━━━━━━━━━━━\n"
+        f"حداقل Payout نمادها: {int(cfg.min_payout)}٪\n"
+        f"حداقل فشار ورود: {float(cfg.min_pressure):g}٪ (پایدار در چند پنجره)\n"
+        f"اختلاف امتیاز لازم دو سمت: {int(cfg.min_score_diff)}\n"
+        f"حداکثر نماد بررسی‌شده: {int(cfg.max_assets)}\n"
+        "وزن‌های امتیازدهی و بقیه آستانه‌ها در فایل config استراتژی قابل تغییرند."
+    )
+
+
+def _smart_snapshot_text(chat_id: int) -> str:
+    cfg = _smart_cfg(chat_id)
+    last = smart_last.get(chat_id, {}) or {}
+    running = chat_id in smart_tasks and not smart_tasks[chat_id].done()
+    lines = ["📊 تحلیل زنده — Smart Candle Pressure", "━━━━━━━━━━━━━━━━"]
+    if cfg.kill_switch:
+        lines.append("⛔ کیل سوییچ فعال است؛ تحلیل متوقف/بدون ترید")
+    if not running:
+        lines.append("تحلیل فعالی در حال اجرا نیست. از پنل Smart دکمهٔ «▶️ شروع تحلیل» را بزن.")
+        lines.append(f"آخرین وضعیت: {last.get('status') or '-'}")
+        return "\n".join(lines)
+    assets = last.get("assets") or {}
+    if not assets:
+        lines.append("⏳ اولین داده‌ها در حال جمع‌آوری است...")
+    for asset in sorted(assets):
+        st = assets[asset] or {}
+        bp, sp = st.get("pressure") or (50.0, 50.0)
+        _act = st.get("last_action") or "NO TRADE"
+        _tag = "🟢" if _act == "CALL" else ("🔴" if _act == "PUT" else "⚪")
+        lines.append(f"{_tag} {_asset_display(asset)}: خرید {float(bp):.0f}٪ | فروش {float(sp):.0f}٪ | "
+                     f"خروجی: {_act} | امتیاز CALL {_fmt_num(st.get('score_call'))} / PUT {_fmt_num(st.get('score_put'))}")
+        _rs = (st.get("last_reasons") or [""])[0]
+        if _rs:
+            lines.append(f"   {_rs}")
+    op = storage.get_open_paper_trade(chat_id)
+    if op and op.get("setup") == "smart_pressure":
+        lines.append(f"\n💳 ترید باز: {_asset_display(op.get('asset', ''))} {op.get('direction', '')} | {float(op.get('amount') or 0):.2f}$")
+    return "\n".join(lines)
+
+
+def _fmt_num(v):
+    try:
+        return f"{float(v):.0f}"
+    except Exception:
+        return "-"
+
+
+def _smart_stats_text(chat_id: int) -> str:
+    trades = [t for t in storage.paper_trades(chat_id, limit=500)
+              if t.get("setup") == "smart_pressure" and t.get("result") in ("win", "loss", "draw")]
+    if not trades:
+        return ("📈 آمار عملکرد Smart Candle Pressure\n\nهنوز معاملهٔ بسته‌شده‌ای ثبت نشده است.\n"
+                "از پنل Smart دکمهٔ «▶️ شروع تحلیل» را بزن؛ دادهٔ تیک هم برای بک‌تست ذخیره می‌شود.")
+    bal = (smart_last.get(chat_id, {}) or {}).get("exec_balance")
+    rep = sniper.performance_report(trades, float(bal or 1000.0))
+    return _format_report(rep, "📈 آمار عملکرد Smart Candle Pressure")
+
+
+def _smart_history_text(chat_id: int) -> str:
+    trades = [t for t in storage.paper_trades(chat_id, limit=100) if t.get("setup") == "smart_pressure"]
+    if not trades:
+        return "📋 تاریخچه معاملات Smart\n\nهنوز معامله‌ای ثبت نشده است."
+    lines = ["📋 تاریخچه معاملات Smart Candle Pressure"]
+    for t in list(reversed(trades))[:15]:
+        _res = {"win": "✅ برد", "loss": "❌ باخت", "draw": "➖ مساوی"}.get(t.get("result"), "⏳ باز")
+        lines.append(f"{_asset_display(t.get('asset', ''))} {t.get('direction', '')} | امتیاز {t.get('score')} | "
+                     f"{float(t.get('amount') or 0):.2f}$ | {_res} | سود: {float(t.get('profit') or 0):+.2f}$")
+    return "\n".join(lines)
+
+
+def _smart_run_backtest(chat_id: int) -> str:
+    cfg = _smart_cfg(chat_id)
+    path = os.path.join(_SMART_DATA_DIR, "smart_ticks.jsonl")
+    rep = TickBacktester(cfg).run(path=path)
+    if not rep.get("ok"):
+        return "🧪 بک‌تست Smart Candle Pressure\n\n❌ " + str(rep.get("error") or "داده کافی نیست")
+    lines = ["🧪 بک‌تست Smart Candle Pressure (تیک واقعی ثبت‌شده)",
+             f"کل تیک‌ها: {rep['total_ticks']} | کندل‌ها: {rep['total_candles']}",
+             "━━━━━━━━━━━━━━━━"]
+    for sec in ("3", "5", "8", "10", "12", "15", "20", "25", "30"):
+        r = rep["by_analysis_second"].get(sec, {}).get("report") or {}
+        lines.append(f"تحلیل ثانیهٔ {sec}: {r.get('total_trades', 0)} ترید | وین‌ریت {float(r.get('winrate') or 0) * 100:.1f}٪ | "
+                     f"EV {float(r.get('expected_value') or 0):+.3f} واحد")
+    _r15 = rep["by_analysis_second"].get("15", {}).get("report") or {}
+    lines.append("━━━━━━━━━━━━━━━━")
+    lines.append(f"نمونهٔ خارج از نمونه (تحلیل ۱۵ ثانیه): {_r15.get('out_of_sample', {})}")
+    lines.append("اعداد فقط روی دادهٔ واقعی ثبت‌شده محاسبه شده‌اند؛ سود تضمینی وجود ندارد.")
+    return "\n".join(lines)
+
+
+async def smart_loop(chat_id: int, app):
+    """حلقهٔ Smart Candle Pressure: پولینگ کندل در حال تشکیل + تصمیم داخل همان کندل."""
+    u0 = storage.get_user(chat_id)
+    cfg = _smart_cfg(chat_id)
+    strat = SmartCandlePressure(cfg)
+    client = _make_exec_client(u0)
+    _real = (u0.get("exec_account") or "demo") == "real"
+    _acct_label = "🔴 واقعی" if _real else "🟢 دمو"
+    if client.simulation:
+        await app.bot.send_message(chat_id,
+            "🔥 Smart Candle Pressure\n❌ فریم حساب اجرا ثبت نشده است؛ بدون حساب نمی‌توان تحلیل/ترید کرد.\n"
+            "از «💳 حساب اجرا و موجودی» حساب دمو یا واقعی را انتخاب و SSID آن را ثبت کن.",
+            reply_markup=_smart_keyboard(storage.get_user(chat_id), cfg))
+        smart_tasks.pop(chat_id, None)
+        return
+    ok = await client.connect(timeout=25 if _real else 15)
+    if _real:
+        _maybe_save_region(chat_id, u0, client)
+    if not ok:
+        await app.bot.send_message(chat_id,
+            "🔥 Smart Candle Pressure\n❌ اتصال به حساب اجرا برقرار نشد (توکن SSID کهنه یا رد شده است).",
+            reply_markup=_smart_keyboard(storage.get_user(chat_id), cfg))
+        smart_tasks.pop(chat_id, None)
+        return
+    _cancel_stale_open(chat_id)
+    os.makedirs(_SMART_DATA_DIR, exist_ok=True)
+    recorder = TickRecorder(os.path.join(_SMART_DATA_DIR, "smart_ticks.jsonl"))
+    dlogger = DecisionLogger(os.path.join(_SMART_DATA_DIR, "smart_decisions.jsonl"))
+    samples = SampleRecorder(os.path.join(_SMART_DATA_DIR, "smart_samples.jsonl"))
+    smart_last[chat_id] = {"started": time.time(), "connected": True, "assets": {}, "status": "running", "exec_real": _real}
+    await app.bot.send_message(chat_id,
+        "🔥 Smart Candle Pressure شروع شد — تحلیل داخل کندل زندهٔ M1\n"
+        f"حساب اجرا: {_acct_label} | انقضا: {_smart_expiry_label(cfg)} | حداقل امتیاز: {int(cfg.min_score)}\n"
+        "برای دیدن فشار لحظه‌ای از دکمهٔ «📊 تحلیل زنده» در پنل استفاده کن.",
+        reply_markup=_smart_keyboard(storage.get_user(chat_id), cfg))
+    trend_cache: dict = {}
+    closed_cache: dict = {}
+    catalog_cache = {"t": 0.0, "items": []}
+    feed_last_sent = 0.0
+    traded_keys = set()
+    risk_mgr = SmartRiskManager(cfg)
+    try:
+        while chat_id in smart_tasks and not smart_tasks[chat_id].done():
+            try:
+                u = storage.get_user(chat_id)
+                cfg = _smart_cfg(chat_id)
+                strat.cfg = cfg
+                risk_mgr.cfg = cfg
+                smart_last[chat_id]["status"] = "kill_switch" if cfg.kill_switch else "running"
+                if cfg.kill_switch:
+                    await asyncio.sleep(2)
+                    continue
+                if time.time() - catalog_cache["t"] > 30 or not catalog_cache["items"]:
+                    try:
+                        _cat = await client.get_asset_catalog()
+                        _items = sorted((c for c in _cat if c.get("active") and int(c.get("payout") or 0) >= cfg.min_payout),
+                                         key=lambda x: x.get("payout", 0), reverse=True)[:int(cfg.max_assets or 6)]
+                        if _items:
+                            catalog_cache = {"t": time.time(), "items": _items}
+                    except Exception:
+                        log.exception("smart catalog failed")
+                items = catalog_cache["items"]
+                if storage.get_open_paper_trade(chat_id):
+                    smart_last[chat_id]["status"] = "open_trade"
+                    await asyncio.sleep(1.2)
+                    continue
+                smart_last[chat_id]["status"] = "running"
+                for item in items:
+                    asset = item["asset"]
+                    payout = int(item.get("payout") or 0)
+                    try:
+                        snap = await client.get_candles(asset, 60, 3, min_count=2, wait_seconds=2)
+                    except Exception:
+                        continue
+                    if not snap:
+                        continue
+                    forming = snap[-1]
+                    c_open_t = int(forming.get("time") or 0)
+                    if not c_open_t:
+                        continue
+                    now_ts = time.time()
+                    price = float(forming.get("close") or 0)
+                    if price <= 0:
+                        continue
+                    st = smart_last[chat_id].setdefault("assets", {}).setdefault(
+                        asset, {"ticks": [], "candle_open": c_open_t})
+                    if st.get("candle_open") != c_open_t:
+                        st["candle_open"] = c_open_t
+                        st["ticks"] = []
+                    st["ticks"].append({"ts": now_ts, "price": price})
+                    st["ticks"] = [t for t in st["ticks"] if now_ts - t["ts"] <= 75]
+                    recorder.record(asset, now_ts, c_open_t, float(forming.get("open") or price),
+                                    float(forming.get("high") or price), float(forming.get("low") or price),
+                                    price, payout)
+                    _ck = closed_cache.get(asset)
+                    if not _ck or _ck[0] != c_open_t:
+                        try:
+                            _hist = await client.get_candles(asset, 60, 134, min_count=100, wait_seconds=4)
+                            closed = _hist[:-1] if len(_hist) > 1 else _hist
+                        except Exception:
+                            closed = (_ck[1] if _ck else [])
+                        closed_cache[asset] = (c_open_t, closed)
+                    else:
+                        closed = _ck[1]
+                    try:
+                        _t5, _t15 = await _htf_trends(client, asset, trend_cache)
+                        _m5d, _m15d = _t5.get("direction"), _t15.get("direction")
+                    except Exception:
+                        _m5d = _m15d = None
+                    dec = strat.decide(asset=asset, candle_open_time=c_open_t, timeframe_sec=60,
+                                       open_price=float(forming.get("open") or price),
+                                       high=float(forming.get("high") or price),
+                                       low=float(forming.get("low") or price),
+                                       current_price=price, ticks=st["ticks"],
+                                       closed_candles=closed, payout_pct=payout,
+                                       m5_dir=_m5d, m15_dir=_m15d, now_ts=now_ts)
+                    st["pressure"] = (dec.buy_pressure, dec.sell_pressure)
+                    st["last_action"] = dec.action
+                    st["score_call"] = dec.score_call
+                    st["score_put"] = dec.score_put
+                    st["last_reasons"] = dec.reasons
+                    st["phase"] = dec.phase
+                    st["elapsed"] = dec.elapsed
+                    dlogger.log({"ts": now_ts, "asset": asset, "candle_open": c_open_t,
+                                 "action": dec.action, "score_call": dec.score_call, "score_put": dec.score_put,
+                                 "buy_pressure": dec.buy_pressure, "sell_pressure": dec.sell_pressure,
+                                 "source": dec.pressure_source, "phase": dec.phase,
+                                 "duration": dec.duration, "reasons": dec.reasons,
+                                 "failed": dec.failed_filters, "features": dec.features},
+                                force=dec.action in ("CALL", "PUT"))
+                    if dec.action not in ("CALL", "PUT"):
+                        continue
+                    key = f"{asset}|smart|{dec.action}|{c_open_t}"
+                    if key in traded_keys:
+                        continue
+                    bal = await _account_balance(client, chat_id)
+                    _ok_r, _reason_r, _amount = risk_mgr.check(
+                        [t for t in storage.paper_trades(chat_id, limit=300) if t.get("setup") == "smart_pressure"],
+                        bal, None, key, now_ts)
+                    if not _ok_r:
+                        smart_last[chat_id]["status"] = _reason_r
+                        log.info("smart trade %s %s رد شد (ریسک): %s", chat_id, asset, _reason_r)
+                        continue
+                    _dur = int(dec.duration or 60)
+                    _mtype = sniper.classify_market(asset, item.get("is_otc"))
+                    tid = storage.add_paper_trade(
+                        chat_id, asset, dec.action, "smart_pressure", int(dec.score or 0),
+                        _amount, payout, dec.entry_price, c_open_t, c_open_t + 60,
+                        _mtype, key, list(dec.reasons or []))
+                    if tid is None:
+                        traded_keys.add(key)
+                        continue
+                    traded_keys.add(key)
+                    tr = {"id": tid, "asset": asset, "direction": dec.action, "setup": "smart_pressure",
+                          "score": int(dec.score or 0), "amount": _amount, "payout": payout,
+                          "entry_price": dec.entry_price, "entry_time": c_open_t,
+                          "expiry_time": int(dec.target_expiry or (c_open_t + 60)),
+                          "market_type": _mtype, "exec_label": _acct_label,
+                          "reasons": "\n".join(dec.reasons or [])}
+                    _text0 = format_smart_signal(
+                        asset=asset, display=_asset_display(asset), direction=dec.action,
+                        score=dec.score, buy_p=dec.buy_pressure, sell_p=dec.sell_pressure,
+                        pressure_source=dec.pressure_source, amount=_amount, duration=_dur,
+                        entry_price=dec.entry_price, entry_text=_fmt_ts(c_open_t),
+                        expiry_text=_fmt_ts(int(dec.target_expiry or (c_open_t + 60))),
+                        account_label=_acct_label, reasons=dec.reasons)
+                    _msg = await app.bot.send_message(chat_id, _text0, reply_markup=_signal_keyboard(False))
+                    storage.set_paper_message(tid, _msg.message_id)
+                    try:
+                        _ores = await asyncio.wait_for(
+                            client.place_order(asset, _amount, dec.action, _dur), timeout=_dur + 120)
+                    except Exception:
+                        log.exception("smart place_order failed/timeout")
+                        _ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
+                    _now2 = time.time()
+                    if _ores.get("ok"):
+                        _profit = round(float(_ores.get("profit") or 0), 8)
+                        _result = "win" if _profit > 0 else ("loss" if _profit < 0 else "draw")
+                        storage.close_paper_trade(tid, _result, _profit, 0.0, _now2)
+                        try:
+                            samples.append({"features": dec.features,
+                                            "label": 1 if _result == "win" else (0 if _result == "loss" else None),
+                                            "asset": asset, "candle_open": c_open_t, "direction": dec.action})
+                        except Exception:
+                            pass
+                        _bal_line = f"\n💳 موجودی حساب: {bal + _profit:.2f}$" if bal is not None else ""
+                        if _result == "win":
+                            _block = f"✅ نتیجه: WIN\n💰 سود: +{_profit:.2f}${_bal_line}"
+                        elif _result == "loss":
+                            _block = f"❌ نتیجه: LOSS\n💸 ضرر: {_profit:.2f}${_bal_line}"
+                        else:
+                            _block = f"➖ نتیجه: DRAW (مساوی — بدون سود/ضرر){_bal_line}"
+                        if _ores.get("order_id"):
+                            _block += f"\n🧾 سفارش Pocket Option: {_ores['order_id']}"
+                    else:
+                        storage.close_paper_trade(tid, "cancelled", 0.0, 0.0, _now2)
+                        _block = f"❌ سفارش ثبت نشد:\n{str(_ores.get('error') or 'خطای نامشخص')[:250]}"
+                    _final = format_smart_signal(
+                        asset=asset, display=_asset_display(asset), direction=dec.action,
+                        score=dec.score, buy_p=dec.buy_pressure, sell_p=dec.sell_pressure,
+                        pressure_source=dec.pressure_source, amount=_amount, duration=_dur,
+                        entry_price=dec.entry_price, entry_text=_fmt_ts(c_open_t),
+                        expiry_text=_fmt_ts(int(dec.target_expiry or (c_open_t + 60))),
+                        account_label=_acct_label, reasons=dec.reasons, result_block=_block)
+                    try:
+                        await app.bot.edit_message_text(_final, chat_id=chat_id, message_id=_msg.message_id,
+                                                        reply_markup=_signal_keyboard(True))
+                    except Exception:
+                        try:
+                            await app.bot.send_message(chat_id, _final, reply_markup=_signal_keyboard(True))
+                        except Exception:
+                            pass
+                recorder.flush()
+                if int(u.get("live_feed", 1) or 0) and time.time() - feed_last_sent >= 3:
+                    feed_last_sent = time.time()
+                    await _feed_send(app, chat_id, "smart", _smart_snapshot_text(chat_id))
+                await asyncio.sleep(0.8)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("smart loop cycle error (ادامه می‌دهیم)")
+                await asyncio.sleep(2)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        smart_tasks.pop(chat_id, None)
+        try:
+            recorder.flush()
+        except Exception:
+            pass
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        if chat_id not in _sniper_quiet_stop:
+            try:
+                await asyncio.shield(app.bot.send_message(
+                    chat_id, "⏹ تحلیل Smart Candle Pressure متوقف شد.",
+                    reply_markup=_smart_keyboard(storage.get_user(chat_id), _smart_cfg(chat_id))))
+            except Exception:
+                pass
+        _sniper_quiet_stop.discard(chat_id)
+
+
+
+
+def _live_snapshot_text(chat_id: int) -> str:
+    head = "📡 تحلیل زنده\n━━━━━━━━━━━━━━━━\n"
+    _sr = chat_id in sniper_tasks and not sniper_tasks[chat_id].done()
+    _ar = chat_id in ai_tasks and not ai_tasks[chat_id].done()
+    body = ""
+    if _sr:
+        last = sniper_last.get(chat_id, {}) or {}
+        head += (f"🎯 Silent Sniper در حال اجراست\n"
+                 f"وضعیت: {last.get('status') or '-'} | بررسی‌شده: {last.get('universe', '-')} ارز | "
+                 f"هم‌جهت: {last.get('aligned', '-')} | سطح: {last.get('level') or '-'}\n")
+        body = last.get("last_feed") or "⏳ اولین اسکن در حال انجام است؛ چند ثانیه صبر کن و «🔄 به‌روزرسانی» را بزن."
+    elif _ar:
+        last = ai_last.get(chat_id, {}) or {}
+        scan = last.get("ai_scan") or {}
+        _best = (scan.get("best") or {}).get("asset") or "-"
+        head += (f"🤖 حالت هوش مصنوعی در حال اجراست\n"
+                 f"بهترین کاندید: {_best} | کاندیدهای آماده ترید: {scan.get('candidates', '-')} | "
+                 f"حداقل اعتماد AI: {scan.get('min_conf') or '-'}٪\n")
+        body = last.get("last_feed") or "⏳ اولین تحلیل در حال انجام است؛ چند ثانیه صبر کن و «🔄 به‌روزرسانی» را بزن."
+    else:
+        head += "تحلیل فعالی در حال اجرا نیست.\nاز منوی اصلی «▶️ شروع ترید خودکار» را بزن و روش را انتخاب کن."
+    op = storage.get_open_paper_trade(chat_id)
+    tail = ""
+    if op:
+        tail = (f"\n\n💳 ترید باز روی حساب: {_asset_display(op.get('asset', ''))} {op.get('direction', '')} | "
+                f"{float(op.get('amount') or 0):.2f}$ | ستاپ: {op.get('setup', '-')}")
+    return head + ("\n" + body if body else "") + tail
+
 
 
 def _sniper_feed_text(collected: dict, u: dict, opened_tid=None) -> str:
@@ -470,8 +971,9 @@ async def _htf_trends(client, asset, cache):
     ent = cache.get(asset)
     if ent and ent.get("expires", 0) > now:
         return ent["t5"], ent["t15"]
-    m5_all = await client.get_candles(asset, 300, 420, min_count=215, wait_seconds=8)
-    m15_all = await client.get_candles(asset, 900, 420, min_count=215, wait_seconds=8)
+    m5_all, m15_all = await asyncio.gather(
+        client.get_candles(asset, 300, 420, min_count=215, wait_seconds=8),
+        client.get_candles(asset, 900, 420, min_count=215, wait_seconds=8))
     c5 = m5_all[:-1] if len(m5_all) > 1 else m5_all
     c15 = m15_all[:-1] if len(m15_all) > 1 else m15_all
     t5 = sniper.trend_for(c5, "M5")
@@ -486,18 +988,18 @@ async def _htf_trends(client, asset, cache):
                 return e + 10
         return now + 240
 
+    _jit = sum(asset.encode()) % 90  # پخش‌کردن انقضای کش بین ارزها (جلوگیری از گلوگاه هم‌زمان)
     # داده ناکافی (مثلاً شروع اتصال) را طولانی کش نکن تا روندها برای چند دقیقه خالی قفل نشوند
     if len(c5) >= 215 and len(c15) >= 215:
-        cache[asset] = {"t5": t5, "t15": t15, "expires": min(_exp(c5, 300), _exp(c15, 900))}
+        cache[asset] = {"t5": t5, "t15": t15, "expires": min(_exp(c5, 300), _exp(c15, 900)) + _jit}
     else:
         cache[asset] = {"t5": t5, "t15": t15, "expires": now + 20}
     return t5, t15
 
 
-async def _sniper_scan_m1(client, item, u, t5, t15):
+def _sniper_analyze_m1(item, u, t5, t15, m1_all):
     asset = item["asset"]
-    m1_all = await client.get_candles(asset, 60, 170, min_count=80, wait_seconds=4)
-    if len(m1_all) < 75:
+    if not m1_all or len(m1_all) < 75:
         return None
     closed = m1_all[:-1]
     _tmode, _mscore, _lvl = _level_cfg(u)
@@ -510,6 +1012,12 @@ async def _sniper_scan_m1(client, item, u, t5, t15):
             "is_otc": item.get("is_otc"), "market_type": sniper.classify_market(asset, item.get("is_otc")),
             "analysis": res, "entry_candle": m1_all[-1], "closed_last": closed[-1],
             "counts": {"m1": len(m1_all)}}
+
+
+async def _sniper_scan_m1(client, item, u, t5, t15):
+    m1_all = await client.get_candles(item["asset"], 60, 170, min_count=80, wait_seconds=4)
+    return _sniper_analyze_m1(item, u, t5, t15, m1_all)
+
 
 
 async def _sniper_collect(client, u, cache):
@@ -526,7 +1034,9 @@ async def _sniper_collect(client, u, cache):
             entry = {"asset": item["asset"], "payout": item.get("payout", 0),
                      "t5": None, "t15": None, "aligned": False,
                      "n5": None, "n15": None, "why5": "", "why15": ""}
+            _m1_task = None
             try:
+                _m1_task = asyncio.create_task(client.get_candles(item["asset"], 60, 170, min_count=80, wait_seconds=4))
                 t5, t15 = await _htf_trends(client, item["asset"], cache)
                 entry["t5"], entry["t15"] = t5.get("direction"), t15.get("direction")
                 entry["n5"], entry["n15"] = t5.get("_n"), t15.get("_n")
@@ -536,9 +1046,11 @@ async def _sniper_collect(client, u, cache):
                 entry["aligned"] = bool(_ok)
                 # همه ارزها اسکن عمیق M1 می‌شوند (نه فقط هم‌جهت‌ها) تا امتیاز هر ارز دیده شود؛
                 # گیت روند داخل موتور جلوی ورود نامعتبر را می‌گیرد.
-                scan = await _sniper_scan_m1(client, item, u, t5, t15)
+                scan = _sniper_analyze_m1(item, u, t5, t15, await _m1_task)
                 return entry, scan
             except Exception:
+                if _m1_task is not None:
+                    _m1_task.cancel()
                 log.exception("sniper collect %s", item.get("asset"))
                 entry["error"] = True
                 return entry, None
@@ -883,8 +1395,10 @@ async def sniper_loop(chat_id: int, app):
                     best = max(candidates, key=lambda s: (s["analysis"].get("score") or 0,
                                                           s.get("payout") or 0))
                     _opened_tid = await _open_account_trade(app, chat_id, u, best, exec_client)
+                _ft = _sniper_feed_text(collected, u, _opened_tid)
+                sniper_last[chat_id]["last_feed"] = _ft
                 if int(u.get("live_feed", 1) or 0):
-                    await _feed_send(app, chat_id, "sniper", _sniper_feed_text(collected, u, _opened_tid))
+                    await _feed_send(app, chat_id, "sniper", _ft)
                 await asyncio.sleep(3)
             except asyncio.CancelledError:
                 raise
@@ -920,14 +1434,14 @@ async def _ai_eval_asset(client, u, item):
     """یک دارایی را با داده واقعی (M1/M5/M15) برای AI می‌سازد و نظر AI را می‌گیرد."""
     asset = item["asset"]
     payout = item.get("payout", 0)
-    m1 = await client.get_candles(asset, 60, 170, min_count=80, wait_seconds=3)
+    m1, m5, m15 = await asyncio.gather(
+        client.get_candles(asset, 60, 170, min_count=80, wait_seconds=3),
+        client.get_candles(asset, 300, 260, min_count=200, wait_seconds=3),
+        client.get_candles(asset, 900, 220, min_count=200, wait_seconds=3))
     if len(m1) < 75:
         return None
     closed = m1[:-1]
     forming = m1[-1]
-    # EMA200 حداقل ۲۰۰ کندل می‌خواهد؛ M5/M15 را به‌اندازه کافی می‌گیریم تا روند معتبر باشد
-    m5 = await client.get_candles(asset, 300, 260, min_count=200, wait_seconds=3)
-    m15 = await client.get_candles(asset, 900, 220, min_count=200, wait_seconds=3)
     closed5 = m5[:-1] if len(m5) > 1 else m5
     closed15 = m15[:-1] if len(m15) > 1 else m15
     try:
@@ -1074,7 +1588,7 @@ async def ai_trade_loop(chat_id: int, app):
                     ai_last.setdefault(chat_id, {})["ai_status"] = "no_assets"
                     await asyncio.sleep(15)
                     continue
-                sem = asyncio.Semaphore(3)
+                sem = asyncio.Semaphore(4)
 
                 async def _eval(item):
                     async with sem:
@@ -1195,8 +1709,10 @@ async def ai_trade_loop(chat_id: int, app):
                                 await app.bot.send_message(chat_id, _final, reply_markup=_signal_keyboard(True))
                             except Exception:
                                 pass
+                _ft_ai = _ai_feed_text(rows, _opened_asset)
+                ai_last.setdefault(chat_id, {})["last_feed"] = _ft_ai
                 if int(u.get("live_feed", 1) or 0):
-                    await _feed_send(app, chat_id, "ai", _ai_feed_text(rows, _opened_asset))
+                    await _feed_send(app, chat_id, "ai", _ft_ai)
                 await asyncio.sleep(12)
             except asyncio.CancelledError:
                 raise
@@ -1478,7 +1994,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _classic_run = chat_id in tasks and not tasks[chat_id].done()
         _sniper_run = chat_id in sniper_tasks and not sniper_tasks[chat_id].done()
         _ai_run = chat_id in ai_tasks and not ai_tasks[chat_id].done()
-        if _classic_run or _sniper_run or _ai_run or u["auto_trade"]:
+        _smart_run = chat_id in smart_tasks and not smart_tasks[chat_id].done()
+        if _classic_run or _sniper_run or _ai_run or _smart_run or u["auto_trade"]:
             storage.update_user(chat_id, auto_trade=0, sniper_enabled=0)
             _sniper_quiet_stop.add(chat_id)
             if _classic_run:
@@ -1487,6 +2004,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 sniper_tasks[chat_id].cancel()
             if _ai_run:
                 ai_tasks[chat_id].cancel()
+            if _smart_run:
+                smart_tasks[chat_id].cancel()
             await safe_edit(q, "⏸ ترید خودکار متوقف شد.", reply_markup=main_menu(storage.get_user(chat_id)))
         else:
             # انتخاب روش ترید: با ستاپ یا با هوش مصنوعی (هر دو روی حساب اجرا)
@@ -1504,6 +2023,38 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "🤖 هوش مصنوعی: خودِ AI بازار را تحلیل می‌کند، جهت ترید را مشخص می‌کند و سیگنال می‌فرستد.\n\n"
                 "در هر دو روش زمان ورود و انقضای ۶۰ ثانیه‌ای خودکار تعیین و در پیام سیگنال (ساعت تهران) نوشته می‌شود.",
                 reply_markup=_mode_kb)
+
+    elif d == "timed_toggle":
+        storage.update_user(chat_id, timed_entry=0 if int(u.get("timed_entry", 1) or 0) else 1)
+        uu = storage.get_user(chat_id)
+        await safe_edit(q,
+            f"⏰ تایم شناور (Auto-close سرِ کندل): {'✅ روشن شد' if int(uu.get('timed_entry', 1) or 0) else '❌ خاموش شد'}.\n"
+            "روشن: ورود سرِ ابتدای کندل بعدی و بسته‌شدن دقیقاً روی مرز دقیقه؛ دقیق ولی ممکن است تا یک دقیقه دیرتر وارد شود.\n"
+            "خاموش: ورود فوری با انقضای ثابت ۶۰ ثانیه از لحظهٔ ورود.",
+            reply_markup=main_menu(uu))
+        try:
+            await q.answer()
+        except Exception:
+            pass
+
+    elif d == "live_screen":
+        _txt = _live_snapshot_text(chat_id)
+        try:
+            await ctx.application.bot.send_message(chat_id, _txt, reply_markup=_live_keyboard())
+        except Exception:
+            await safe_edit(q, _txt, reply_markup=_live_keyboard())
+        try:
+            await q.answer()
+        except Exception:
+            pass
+
+    elif d == "live_refresh":
+        await safe_edit(q, _live_snapshot_text(chat_id), reply_markup=_live_keyboard())
+        try:
+            await q.answer()
+        except Exception:
+            pass
+
 
     elif d == "switch_mode":
         if u["is_demo"]:
@@ -1655,6 +2206,142 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_edit(q, "✅ فیلتر payout به‌روز شد. اسکن بعدی فقط ارزهای بالاتر از این درصد را بررسی می‌کند.",
                         reply_markup=main_menu(storage.get_user(chat_id)))
 
+    elif d.startswith("smart_"):
+        cfg = _smart_cfg(chat_id)
+        uu = storage.get_user(chat_id)
+        if d == "smart_panel":
+            await safe_edit(q, _smart_panel_text(chat_id, uu, cfg), reply_markup=_smart_keyboard(uu, cfg))
+
+        elif d == "smart_start":
+            if chat_id in smart_tasks and not smart_tasks[chat_id].done():
+                await safe_edit(q, _smart_panel_text(chat_id, uu, cfg) + "\n✅ تحلیل قبلاً در حال اجراست.",
+                                reply_markup=_smart_keyboard(uu, cfg))
+            elif cfg.kill_switch:
+                await safe_edit(q, "🛑 کیل سوییچ فعال است؛ اول در «🛡️ مدیریت ریسک» آن را خاموش کن.",
+                                reply_markup=_smart_keyboard(uu, cfg))
+            elif not (_creds_for(uu, (uu.get("exec_account") or "demo") != "real")["ssid"]):
+                await safe_edit(q,
+                    "🔥 Smart Candle Pressure\n❌ فریم حساب اجرا ثبت نشده است.\n"
+                    "از «➕ اضافه کردن اکانت (SSID)» اول فریم دمو یا واقعی را بفرست، بعد شروع کن.",
+                    reply_markup=_smart_keyboard(uu, cfg))
+            else:
+                smart_tasks[chat_id] = asyncio.create_task(smart_loop(chat_id, ctx.application))
+                await safe_edit(q, _smart_panel_text(chat_id, uu, cfg) + "\n⏳ در حال اتصال و شروع تحلیل داخل کندل...",
+                                reply_markup=_smart_keyboard(uu, cfg))
+
+        elif d == "smart_stop":
+            _sniper_quiet_stop.add(chat_id)
+            _t = smart_tasks.pop(chat_id, None)
+            if _t and not _t.done():
+                _t.cancel()
+            await asyncio.sleep(0)
+            _uu2 = storage.get_user(chat_id)
+            await safe_edit(q, _smart_panel_text(chat_id, _uu2, _smart_cfg(chat_id)) + "\n⏹ تحلیل Smart متوقف شد.",
+                            reply_markup=_smart_keyboard(_uu2, _smart_cfg(chat_id)))
+
+        elif d in ("smart_live", "smart_live_refresh"):
+            _txt = _smart_snapshot_text(chat_id)
+            _kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 به‌روزرسانی", callback_data="smart_live_refresh")],
+                [InlineKeyboardButton("🔥 پنل Smart", callback_data="smart_panel")],
+            ])
+            if d == "smart_live":
+                try:
+                    await ctx.application.bot.send_message(chat_id, _txt, reply_markup=_kb)
+                except Exception:
+                    await safe_edit(q, _txt, reply_markup=_kb)
+            else:
+                await safe_edit(q, _txt, reply_markup=_kb)
+            try:
+                await q.answer()
+            except Exception:
+                pass
+
+        elif d in ("smart_buy", "smart_sell"):
+            _side = "🟢 فشار خریداران" if d == "smart_buy" else "🔴 فشار فروشندگان"
+            await safe_edit(q, _side + "\n━━━━━━━━━━━━━━━━\n" + _smart_snapshot_text(chat_id),
+                            reply_markup=_smart_keyboard(uu, cfg))
+
+        elif d == "smart_timing":
+            cfg.timing_profile = _smart_cycle(cfg.timing_profile, ("balanced", "fast", "conservative"))
+            _smart_save_cfg(chat_id, cfg)
+            await safe_edit(q, _smart_panel_text(chat_id, uu, cfg) +
+                            f"\n⏱ پروفایل زمان تحلیل روی «{_SMART_TIMING_FA.get(cfg.timing_profile, cfg.timing_profile)}» تنظیم شد.",
+                            reply_markup=_smart_keyboard(uu, cfg))
+
+        elif d == "smart_expiry":
+            _cur = "same_candle" if cfg.expiry_mode == "same_candle" else int(cfg.expiry_fixed_sec or 60)
+            _nxt = _smart_cycle(_cur, list(EXPIRY_CYCLE))
+            if _nxt == "same_candle":
+                cfg.expiry_mode = "same_candle"
+            else:
+                cfg.expiry_mode = "fixed"
+                cfg.expiry_fixed_sec = int(_nxt)
+            _smart_save_cfg(chat_id, cfg)
+            await safe_edit(q, _smart_panel_text(chat_id, uu, cfg) +
+                            f"\n⌛ حالت انقضا: {_smart_expiry_label(cfg)}",
+                            reply_markup=_smart_keyboard(uu, cfg))
+
+        elif d == "smart_minscore":
+            cfg.min_score = int(_smart_cycle(int(cfg.min_score), list(MIN_SCORE_CYCLE)))
+            _smart_save_cfg(chat_id, cfg)
+            await safe_edit(q, _smart_panel_text(chat_id, uu, cfg) +
+                            f"\n🎯 حداقل امتیاز ورود روی {int(cfg.min_score)} تنظیم شد.",
+                            reply_markup=_smart_keyboard(uu, cfg))
+
+        elif d == "smart_ai":
+            await safe_edit(q,
+                "🧠 تنظیمات هوش مصنوعی\n━━━━━━━━━━━━━━━━\n"
+                "کلیدها و مدل‌های AI در پنل مستقل «🤖 هوش مصنوعی» مدیریت می‌شوند.\n"
+                "این استراتژی بدون AI هم کار می‌کند (تصمیم فقط قانون‌مند است).",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🤖 پنل هوش مصنوعی", callback_data="ai_panel")],
+                    [InlineKeyboardButton("🔥 پنل Smart", callback_data="smart_panel")],
+                ]))
+
+        elif d == "smart_risk":
+            await safe_edit(q, _smart_risk_text(cfg), reply_markup=_smart_risk_keyboard(cfg))
+
+        elif d == "smart_kill":
+            cfg.kill_switch = not cfg.kill_switch
+            _smart_save_cfg(chat_id, cfg)
+            await safe_edit(q, _smart_risk_text(cfg), reply_markup=_smart_risk_keyboard(cfg))
+
+        elif d == "smart_stats":
+            await safe_edit(q, _smart_stats_text(chat_id), reply_markup=_smart_keyboard(uu, cfg))
+
+        elif d == "smart_history":
+            await safe_edit(q, _smart_history_text(chat_id), reply_markup=_smart_keyboard(uu, cfg))
+
+        elif d == "smart_backtest":
+            await safe_edit(q, "🧪 بک‌تست روی تیک‌های واقعی ثبت‌شده در حال اجراست...",
+                            reply_markup=_smart_keyboard(uu, cfg))
+            try:
+                _rep_txt = await asyncio.to_thread(_smart_run_backtest, chat_id)
+            except Exception:
+                log.exception("smart backtest failed")
+                _rep_txt = "🧪 بک‌تست\n❌ خطا در اجرای بک‌تست (لاگ سرور را ببین)."
+            await safe_edit(q, _rep_txt, reply_markup=_smart_keyboard(storage.get_user(chat_id), _smart_cfg(chat_id)))
+
+        elif d == "smart_adv":
+            await safe_edit(q, _smart_adv_text(cfg), reply_markup=_smart_adv_keyboard(cfg))
+
+        elif d == "smart_adv_payout":
+            cfg.min_payout = int(_smart_cycle(int(cfg.min_payout), list(MIN_PAYOUT_CYCLE)))
+            _smart_save_cfg(chat_id, cfg)
+            await safe_edit(q, _smart_adv_text(cfg), reply_markup=_smart_adv_keyboard(cfg))
+
+        elif d == "smart_adv_pressure":
+            cfg.min_pressure = float(_smart_cycle(float(cfg.min_pressure), list(MIN_PRESSURE_CYCLE)))
+            _smart_save_cfg(chat_id, cfg)
+            await safe_edit(q, _smart_adv_text(cfg), reply_markup=_smart_adv_keyboard(cfg))
+
+        elif d == "smart_adv_diff":
+            cfg.min_score_diff = int(_smart_cycle(int(cfg.min_score_diff), list(MIN_DIFF_CYCLE)))
+            _smart_save_cfg(chat_id, cfg)
+            await safe_edit(q, _smart_adv_text(cfg), reply_markup=_smart_adv_keyboard(cfg))
+
+
     elif d.startswith("sniper_") or d.startswith("exec_"):
         if d == "sniper_panel":
             await safe_edit(q, _sniper_panel_text(chat_id, u), reply_markup=_sniper_keyboard(u))
@@ -1734,16 +2421,6 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 f"📡 پایش زنده روی هر ارز: {'✅ روشن شد' if int(uu.get('live_feed', 1) or 0) else '❌ خاموش شد'}.\n"
                 "وقتی تحلیل در حال اجراست، حرکت بین ارزها و نتیجه هر تحلیل در یک پیام زنده همین چت نمایش داده می‌شود.",
                 reply_markup=_sniper_settings_keyboard(uu))
-
-        elif d == "sniper_timed":
-            storage.update_user(chat_id, timed_entry=0 if int(u.get("timed_entry", 1) or 0) else 1)
-            uu = storage.get_user(chat_id)
-            await safe_edit(q,
-                f"⏰ ورود دقیق سرِ کندل: {'✅ روشن شد' if int(uu.get('timed_entry', 1) or 0) else '❌ خاموش شد'}.\n"
-                "با حالت روشن، ترید سرِ ابتدای کندل M1 ثبت می‌شود و Auto-close دقیقاً روی مرز دقیقه است؛ "
-                "اگر تحلیل وسط کندل تمام شود، بات صبر می‌کند تا کندل بعد به‌جای ورود در لحظهٔ نامناسب.",
-                reply_markup=_sniper_settings_keyboard(uu))
-
 
         elif d == "sniper_level":
             _order = ["strict", "balanced", "fast"]

@@ -62,7 +62,8 @@ def init_db():
                 ai_prefilter INTEGER DEFAULT 1,
                 exec_account TEXT DEFAULT 'demo',
                 stake_pct REAL DEFAULT 1.0,
-                timed_entry INTEGER DEFAULT 1
+                timed_entry INTEGER DEFAULT 1,
+                smart_cfg TEXT DEFAULT '{}'
             )""")
         # مهاجرت دیتابیس‌های قدیمی: ستون‌های جدید را اضافه کن
         cols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
@@ -98,7 +99,8 @@ def init_db():
                           ("ai_prefilter", "INTEGER DEFAULT 1"),
                           ("exec_account", "TEXT DEFAULT 'demo'"),
                           ("stake_pct", "REAL DEFAULT 1.0"),
-                          ("timed_entry", "INTEGER DEFAULT 1")):
+                          ("timed_entry", "INTEGER DEFAULT 1"),
+                          ("smart_cfg", "TEXT DEFAULT '{}'")):
             if name not in cols:
                 c.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
         # کپی توکن قدیمی (که دمو بود) به اسلات دمو
@@ -190,7 +192,7 @@ def get_user(chat_id: int) -> dict:
                        ("sniper_level", "strict"), ("trade_mode", "setup"),
                        ("ai_min_conf", 70), ("live_feed", 1),
                        ("ai_prefilter", 1), ("exec_account", "demo"),
-                       ("stake_pct", 1.0), ("timed_entry", 1)):
+                       ("stake_pct", 1.0), ("timed_entry", 1), ("smart_cfg", "{}")):
             if u.get(_k) is None:
                 u[_k] = _d
         u["assets_list"] = [a for a in (u["assets"] or "").split(",") if a]
@@ -207,7 +209,7 @@ def update_user(chat_id: int, **fields):
                "ai_google_key", "ai_openrouter_key", "ai_provider", "ai_auto_analyze",
                "ai_model_google", "ai_model_openrouter", "main_engine", "ai_gate",
                "sniper_level", "trade_mode", "ai_min_conf", "live_feed", "ai_prefilter",
-               "exec_account", "stake_pct", "timed_entry"}
+               "exec_account", "stake_pct", "timed_entry", "smart_cfg"}
     fields = {k: v for k, v in fields.items() if k in allowed}
     if not fields:
         return

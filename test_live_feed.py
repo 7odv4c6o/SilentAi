@@ -207,11 +207,14 @@ class CheckedFeedTests(unittest.IsolatedAsyncioTestCase):
                 return [{"asset": "EURUSD_otc", "active": True, "payout": 92},
                         {"asset": "GBPUSD_otc", "active": True, "payout": 90}]
 
+            async def get_candles(self, asset, tf=60, count=60, min_count=None, wait_seconds=8):
+                return []
+
         async def fake_htf(client, asset, cache):
             return ({"direction": "CALL", "indicators": {}},
                     {"direction": None, "indicators": {}})
 
-        async def fake_scan(client, item, u, t5, t15):
+        def fake_analyze(item, u, t5, t15, m1_all):
             return {"asset": item["asset"], "payout": item.get("payout"), "market_type": "OTC",
                     "analysis": {"direction": "CALL", "score": 30, "eligible": False,
                                  "display_only": False, "rejections": ["No liquidity sweep"],
@@ -220,7 +223,7 @@ class CheckedFeedTests(unittest.IsolatedAsyncioTestCase):
 
         u = storage.get_user(self.chat)  # strict پیش‌فرض
         with mock.patch.object(bot, "_htf_trends", fake_htf), \
-                mock.patch.object(bot, "_sniper_scan_m1", fake_scan):
+                mock.patch.object(bot, "_sniper_analyze_m1", fake_analyze):
             collected = await bot._sniper_collect(FakeClient(), u, {})
         self.assertEqual(collected["aligned"], 0)
         self.assertEqual(len(collected["checked"]), 2)

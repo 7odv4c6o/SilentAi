@@ -70,6 +70,44 @@ class MainEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("ستاپ Sniper" in t for t in texts), texts)
         self.assertFalse(any("کلاسیک" in t for t in texts), texts)
 
+    def test_menu_has_timed_and_live_buttons(self):
+        u = storage.get_user(self.chat)
+        kb = self.bot.main_menu(u)
+        datas = [b.callback_data for row in kb.inline_keyboard for b in row]
+        self.assertIn("timed_toggle", datas)
+        self.assertIn("live_screen", datas)
+        texts = self.menu_button_texts(u)
+        self.assertTrue(any("تایم شناور" in t for t in texts), texts)
+        self.assertTrue(any("تحلیل زنده" in t for t in texts), texts)
+
+    async def test_timed_toggle_flips(self):
+        self.assertEqual(int(storage.get_user(self.chat)["timed_entry"]), 1)
+        await self.press("timed_toggle")
+        self.assertEqual(int(storage.get_user(self.chat)["timed_entry"]), 0)
+        await self.press("timed_toggle")
+        self.assertEqual(int(storage.get_user(self.chat)["timed_entry"]), 1)
+
+    async def test_live_screen_idle_and_running(self):
+        t, kb = await self.press("live_screen")
+        self.assertIn("تحلیل فعالی در حال اجرا نیست", t)
+
+        async def _sleep_forever():
+            await asyncio.sleep(3600)
+
+        _task = asyncio.create_task(_sleep_forever())
+        self.bot.sniper_tasks[self.chat] = _task
+        self.bot.sniper_last[self.chat] = {"status": "scanning", "universe": 20, "aligned": 3,
+                                           "level": "x", "last_feed": "FEED_FAIL_TEST"}
+        try:
+            t2, kb2 = await self.press("live_refresh")
+            self.assertIn("FEED_FAIL_TEST", t2)
+            self.assertIn("Silent Sniper در حال اجراست", t2)
+        finally:
+            _task.cancel()
+            self.bot.sniper_tasks.pop(self.chat, None)
+            self.bot.sniper_last.pop(self.chat, None)
+
+
     async def test_main_start_shows_mode_choice(self):
         t, kb = await self.press("toggle_auto")
         self.assertIn("با کدام روش ترید کنم؟", t)
