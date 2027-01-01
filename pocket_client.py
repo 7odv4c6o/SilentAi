@@ -167,6 +167,18 @@ def parse_auth_frame(text: str) -> dict:
 
 
 
+def _history_pages(count: int, timeframe: int, now=None) -> list:
+    """برنامه لود تاریخچه: سرور در هر بار حداکثر ~۱۵۰ کندل برمی‌گرداند؛
+    برای درخواست‌های بزرگ‌تر چند صفحه با لنگر عقب‌رونده می‌فرستیم تا در ذخیره‌سازی جمع شوند."""
+    tf = int(timeframe)
+    anchor = (int(now if now is not None else time.time()) // tf) * tf
+    if int(count) <= 150:
+        return [(anchor, _history_offset(int(count), tf))]
+    pages = min(4, (int(count) + 149) // 150)
+    per_page = _history_offset(150, tf)
+    return [(anchor - pno * 150 * tf, per_page) for pno in range(pages)]
+
+
 def _history_offset(count: int, timeframe: int) -> int:
     """پنجره تاریخچه برحسب ثانیه: count کندل از این تایم‌فریم + حاشیه امن (کف ۹۰۰۰، سقف ۴۵ روز)."""
     return min(45 * 86400, max(9000, int(count) * int(timeframe) + 10 * int(timeframe)))
@@ -540,18 +552,16 @@ class PocketClient:
     async def _request_history(self, asset_enum, timeframe: int, count: int = 60) -> None:
         from pocket_option.models import LoadHistoryPeriodRequest
 
-        now = int(time.time())
-        anchor = (now // int(timeframe)) * int(timeframe)
-        # offset پنجره زمانی (ثانیه) است: برای count کندل در این تایم‌فریم، به اندازه کافی بزرگ باشد
-        offset = _history_offset(int(count), int(timeframe))
-        req = LoadHistoryPeriodRequest(
-            asset=asset_enum,
-            index=int(time.time() * 100),
-            time=float(anchor),
-            offset=offset,
-            period=int(timeframe),
-        )
-        await self._client.emit.load_history_period(req)
+        # offset پنجره زمانی (ثانیه) است؛ سرور ~۱۵۰ کندل در هر لود می‌دهد، پس چند صفحه می‌فرستیم
+        for pno, (anchor_p, offset_p) in enumerate(_history_pages(int(count), int(timeframe))):
+            req = LoadHistoryPeriodRequest(
+                asset=asset_enum,
+                index=int(time.time() * 100) + pno,
+                time=float(anchor_p),
+                offset=offset_p,
+                period=int(timeframe),
+            )
+            await self._client.emit.load_history_period(req)
 
     async def _ensure_subscribed(self, asset_enum, timeframe: int) -> None:
         key = (str(getattr(asset_enum, "value", asset_enum)), int(timeframe))

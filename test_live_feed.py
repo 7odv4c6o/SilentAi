@@ -292,6 +292,18 @@ class HistoryFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(t["direction"])
         self.assertEqual(self.bot._trend_why(t, 50), "داده کم (50 کندل)")
 
+    def test_history_pages_for_m15(self):
+        from pocket_client import _history_pages
+        pages = _history_pages(420, 900, now=1700000400)
+        self.assertEqual(len(pages), 3)
+        anchors = [a for a, _o in pages]
+        self.assertEqual(anchors[0] - anchors[1], 150 * 900)
+        self.assertEqual(anchors[1] - anchors[2], 150 * 900)
+        for _a, off in pages:
+            self.assertGreaterEqual(off, 150 * 900)
+        self.assertEqual(len(_history_pages(60, 60, now=1700000400)), 1)
+        self.assertEqual(len(_history_pages(170, 60, now=1700000400)), 2)
+
     async def test_htf_trends_attaches_counts(self):
         from test_silent_sniper import htf_series
 
