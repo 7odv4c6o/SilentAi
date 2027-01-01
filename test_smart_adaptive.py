@@ -372,6 +372,41 @@ class MajorityPressureTests(unittest.TestCase):
         dec = _decide(cfg, ticks, op, op + 0.00006, op - 0.00006, op + 0.00005, closed, m5=None, m15=None)
         self.assertEqual(dec.action, "NO_TRADE")
 
+    def test_majority_htf_veto_blocks_countertrend_bounce(self):
+        # سناریوی اسکرین‌شات: حرکت برگشتی سبز کوچک در روند نزولی شدید؛ M5 و M15 هر دو PUT
+        closed = _closed_series(step=-0.0004)
+        _p = closed[-1]["close"]
+        closed[-1] = {"time": closed[-1]["time"], "open": _p - 0.0001, "high": _p + 0.0002, "low": _p - 0.0002, "close": _p}
+        op = closed[-1]["close"]
+        ticks = _bull(op)
+        cur = ticks[-1]["price"]
+        cfg = SmartCandleConfig(majority_pressure_mode=True, force_demo=True)
+        dec = _decide(cfg, ticks, op, cur, op - 0.0001, cur, closed, m5="PUT", m15="PUT")
+        self.assertEqual(dec.action, "NO_TRADE", dec.reasons)
+        self.assertTrue(any("روند تایم‌بالا مخالف" in r for r in dec.reasons), dec.reasons)
+
+    def test_majority_closed_trend_guard_blocks_bounce(self):
+        closed = _closed_series(n=119, step=-0.004)
+        _p = closed[-1]["close"]
+        closed.append({"time": BASE, "open": _p, "high": _p + 0.0002, "low": _p - 0.0002, "close": _p + 0.0001})
+        op = closed[-1]["close"]
+        ticks = _bull(op)
+        cur = ticks[-1]["price"]
+        cfg = SmartCandleConfig(majority_pressure_mode=True, force_demo=True)
+        dec = _decide(cfg, ticks, op, cur, op - 0.0001, cur, closed)  # M5/M15 هم‌جهت CALL
+        self.assertEqual(dec.action, "NO_TRADE", dec.reasons)
+        self.assertTrue(any("روند کندل‌های بسته مخالف" in r for r in dec.reasons), dec.reasons)
+
+    def test_majority_weak_candle_quality_blocks(self):
+        closed = _closed_series()
+        op = closed[-1]["close"]
+        ticks = _bull(op)
+        cur = ticks[-1]["price"]
+        cfg = SmartCandleConfig(majority_pressure_mode=True, force_demo=True)
+        dec = _decide(cfg, ticks, op, cur + 0.004, op - 0.004, cur, closed)
+        self.assertNotEqual(dec.action, "CALL", dec.reasons)
+        self.assertTrue(any("بدنهٔ کندل جاری ضعیف" in r for r in dec.reasons), dec.reasons)
+
 
 class FastStartTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -615,6 +650,21 @@ class AccountSelectionAndStakeTests(unittest.TestCase):
         self.assertEqual(bot._stake_amount({"fixed_stake_usd": 0}, 247.5, 49498), 247.5)
         self.assertEqual(bot._stake_amount({}, 247.5, 49498), 247.5)
         self.assertEqual(bot._stake_amount({"fixed_stake_usd": 5.0}, 100, 3.0), 3.0)
+
+
+class PreciseOrderSplitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_open_order_returns_immediately_then_result(self):
+        from pocket_client import PocketClient
+        pc = PocketClient()  # بدون SSID => حالت شبیه‌سازی
+        self.assertTrue(pc.simulation)
+        _t0 = time.time()
+        opened = await pc.open_order("EURUSD_otc", 1.0, "CALL", 2)
+        self.assertTrue(opened["ok"], opened)
+        self.assertLess(time.time() - _t0, 1.0)  # بازشدن سفارش نباید تا انقضا بلاک شود
+        self.assertIn("placed_at", opened)
+        res = await pc.await_order_result(opened, 2)
+        self.assertTrue(res["ok"], res)
+        self.assertIn(res["profit"], (0.8, -1.0))
 
 
 if __name__ == "__main__":

@@ -811,19 +811,12 @@ class PocketClient:
             return []
 
     # ---------- ترید ----------
-    async def place_order(self, asset: str, amount: float, direction: str, duration: int) -> dict:
-        """برمی‌گرداند {'ok': bool, 'win': bool, 'profit': float, 'order_id': str}"""
+    async def open_order(self, asset: str, amount: float, direction: str, duration: int) -> dict:
+        """فقط سفارش را باز می‌کند و سریع برمی‌گردد (بدون انتظار انقضا) تا ورود دقیق سرِ کندل ممکن شود."""
         if self.simulation:
-            import random
-
-            await asyncio.sleep(int(duration))  # انتظار انقضای ترید در شبیه‌سازی
-            win = random.random() < 0.5
-            return {"ok": True, "order_id": "SIM", "win": win,
-                    "profit": round(float(amount) * 0.8, 2) if win else -float(amount)}
-
+            return {"ok": True, "order_id": "SIM", "_sim": True, "amount": float(amount), "placed_at": time.time()}
         if not self._client or not self._ready():
             return {"ok": False, "error": "اتصال Pocket Option آماده نیست (احراز هویت نشده)"}
-
         try:
             from pocket_option.models import DealAction
 
@@ -832,7 +825,7 @@ class PocketClient:
             amt = decimal.Decimal(str(amount))
             if amt < decimal.Decimal("1"):
                 return {"ok": False, "error": "حداقل مبلغ ترید در Pocket Option برابر 1 دلار است"}
-
+            _placed_at = time.time()
             deal = await self._client.deals.open_deal(
                 asset=asset_enum,
                 amount=amt,
@@ -841,6 +834,27 @@ class PocketClient:
                 is_demo=1 if self.is_demo else 0,
                 option_type=100,
             )
+            return {"ok": True, "order_id": str(getattr(deal, "id", "")), "_deal": deal, "placed_at": _placed_at}
+        except Exception as e:
+            log.exception("open_order failed: %s", e)
+            return {"ok": False, "error": str(e)}
+
+    async def await_order_result(self, opened: dict, duration: int) -> dict:
+        """نتیجهٔ سفارش بازشده را تا انقضا انتظار می‌کشد؛ خروجی {'ok','win','profit','order_id'}."""
+        if not opened or not opened.get("ok"):
+            return {"ok": False, "error": (opened or {}).get("error") or "سفارش باز نشده است"}
+        if opened.get("_sim") or self.simulation:
+            import random
+
+            await asyncio.sleep(int(duration))
+            _amt = float(opened.get("amount") or 0)
+            _win = random.random() < 0.5
+            return {"ok": True, "order_id": "SIM", "win": _win,
+                    "profit": round(_amt * 0.8, 2) if _win else -_amt}
+        deal = opened.get("_deal")
+        if deal is None:
+            return {"ok": False, "error": "شیء سفارش برای انتظار نتیجه موجود نیست"}
+        try:
             result = await self._client.deals.check_deal_result(
                 wait_time=int(duration) + 30,
                 deal=deal,
@@ -848,10 +862,17 @@ class PocketClient:
             profit = float(getattr(result, "profit", 0) or 0)
             return {
                 "ok": True,
-                "order_id": str(getattr(deal, "id", "")),
+                "order_id": str(opened.get("order_id") or getattr(deal, "id", "")),
                 "win": profit > 0,
                 "profit": profit,
             }
         except Exception as e:
-            log.exception("place_order failed: %s", e)
+            log.exception("await_order_result failed: %s", e)
             return {"ok": False, "error": str(e)}
+
+    async def place_order(self, asset: str, amount: float, direction: str, duration: int) -> dict:
+        """باز کردن سفارش + انتظار نتیجه (سازگار با فراخوان‌های قدیمی Setup/AI)."""
+        opened = await self.open_order(asset, amount, direction, duration)
+        if not opened.get("ok"):
+            return {"ok": False, "error": opened.get("error") or "سفارش ثبت نشد"}
+        return await self.await_order_result(opened, duration)

@@ -76,6 +76,10 @@ class SmartCandleConfig:
     retrain_interval_sec: int = 1800
     opportunity_horizon_sec: int = 120
     majority_pressure_mode: bool = False  # جهت فقط از فشار غالب خرید/فروش (گزینهٔ سوم شروع)
+    majority_htf_veto: bool = True       # وتوی روند M5/M15 مخالف در حالت فشار غالب
+    majority_closed_trend_guard: bool = True  # وتوی روند کندل‌های بستهٔ اخیر مخالف
+    majority_candle_quality: bool = True      # حداقل بدنه/موقعیت بسته‌شدن کندل جاری
+    majority_score_veto: bool = True          # وتوی اختلاف شدید امتیاز مخالف
     force_demo: bool = False              # اجرای Smart روی دمو اجباری (گزینهٔ سوم شروع)
     # مدیریت ریسک (پیش‌فرض محافظه‌کارانه؛ اجرا روی دمو)
     amount_pct: float = 0.5

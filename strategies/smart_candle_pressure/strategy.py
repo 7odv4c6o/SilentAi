@@ -295,6 +295,42 @@ class SmartCandlePressure:
                 _lc = float(_last_closed.get("close") or 0)
                 if _lo and _lc and ((_dom == "CALL" and _lc < _lo) or (_dom == "PUT" and _lc > _lo)):
                     _mfails.append("آخرین کندل بسته‌شده مخالف جهت غالب است؛ ورود تا تأیید کندل بعد انجام نمی‌شود")
+            if getattr(cfg, "majority_htf_veto", True):
+                _opp_htf = "PUT" if _dom == "CALL" else "CALL"
+                if m5_dir == _opp_htf and m15_dir == _opp_htf:
+                    _mfails.append(f"روند تایم‌بالا مخالف است (M5 و M15 هر دو {_opp_htf})؛ ورود خلاف روند ممنوع")
+            if getattr(cfg, "majority_closed_trend_guard", True) and closed_candles:
+                _opp_sum = 0.0
+                _same_sum = 0.0
+                _opp_n = 0
+                for _rc in closed_candles[-3:]:
+                    _ro = float(_rc.get("open") or 0)
+                    _rcl = float(_rc.get("close") or 0)
+                    if not _ro or not _rcl or _rcl == _ro:
+                        continue
+                    if (_rcl > _ro) == (_dom == "CALL"):
+                        _same_sum += abs(_rcl - _ro)
+                    else:
+                        _opp_sum += abs(_rcl - _ro)
+                        _opp_n += 1
+                _cur_move = abs(float(candle.get("close") or 0) - float(candle.get("open") or 0))
+                if _opp_n >= 2 and _opp_sum > 2.0 * _same_sum and _opp_sum > 2.0 * _cur_move:
+                    _mfails.append("روند کندل‌های بسته مخالف جهت غالب است؛ ورود روی حرکت برگشتیِ خلاف روند ممنوع")
+            if getattr(cfg, "majority_candle_quality", True):
+                _br = float(candle.get("body_ratio") or 0)
+                _cp_raw = candle.get("close_position")
+                _cp = float(_cp_raw) if _cp_raw is not None else 0.5
+                if _br < 0.35:
+                    _mfails.append(f"بدنهٔ کندل جاری ضعیف است (نسبت بدنه {_br:.2f})؛ فشار روی حرکت کوچک قابل اعتماد نیست")
+                if _dom == "CALL" and _cp < 0.60:
+                    _mfails.append(f"موقعیت قیمت در کندل پایین است (بسته‌شدن {_cp:.2f} از کندل)؛ قدرت خرید کافی نیست")
+                if _dom == "PUT" and _cp > 0.40:
+                    _mfails.append(f"موقعیت قیمت در کندل بالا است (بسته‌شدن {_cp:.2f} از کندل)؛ قدرت فروش کافی نیست")
+            if getattr(cfg, "majority_score_veto", True):
+                _dom_sc = dec.score_call if _dom == "CALL" else dec.score_put
+                _opp_sc = dec.score_put if _dom == "CALL" else dec.score_call
+                if (_opp_sc - _dom_sc) >= 20:
+                    _mfails.append(f"امتیاز کلی خلاف جهت غالب است (CALL {dec.score_call:.0f} / PUT {dec.score_put:.0f})؛ ورود ممنوع")
             _ver_m = persistence.get("verdicts") or []
             if _ver_m and not any(("GROWING" in v or "STABLE" in v) for v in _ver_m):
                 _mfails.append("فشار هنوز پایدار نشده (در پنجره‌های زمانی نوسان دارد)؛ منتظر تثبیت فشار")
