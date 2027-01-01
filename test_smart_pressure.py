@@ -305,6 +305,14 @@ class BotPanelTests(unittest.IsolatedAsyncioTestCase):
             async def get_balance(self, timeout=8):
                 return 10000
 
+            def get_ticks(self, asset, since_ts=None):
+                # تیک واقعی استریم شبیه‌سازی‌شده: صعودی از ابتدای کندل جاری
+                if self._open_t is None:
+                    return []
+                n = min(self._poll, 20)
+                _now = time.time()
+                return [{"ts": _now - (n - i), "price": 1.1000 + i * 0.0002} for i in range(n + 1)]
+
             async def place_order(self, asset, amount, direction, duration=60):
                 self.orders.append((asset, amount, direction, duration))
                 return {"ok": True, "profit": round(float(amount) * 0.9, 2), "order_id": "SMT1"}

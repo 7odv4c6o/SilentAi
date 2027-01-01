@@ -287,6 +287,17 @@ class SmartCandlePressure:
             _blocked, _rlist = self.reversal.check(_dom, pressure, candle, momentum, structure, cfg)
             if _blocked:
                 _mfails.append("تشخیص برگشت: " + "؛ ".join(_rlist))
+            if tf and elapsed < 0.2 * tf:
+                _mfails.append(f"کندل تازه شروع شده ({elapsed:.0f} ثانیه از {tf} ثانیه)؛ برای پرهیز از ورود روی حرکت لحظه‌ای منتظر شکل‌گیری کندل می‌مانیم")
+            _last_closed = closed_candles[-1] if closed_candles else None
+            if _last_closed:
+                _lo = float(_last_closed.get("open") or 0)
+                _lc = float(_last_closed.get("close") or 0)
+                if _lo and _lc and ((_dom == "CALL" and _lc < _lo) or (_dom == "PUT" and _lc > _lo)):
+                    _mfails.append("آخرین کندل بسته‌شده مخالف جهت غالب است؛ ورود تا تأیید کندل بعد انجام نمی‌شود")
+            _ver_m = persistence.get("verdicts") or []
+            if _ver_m and not any(("GROWING" in v or "STABLE" in v) for v in _ver_m):
+                _mfails.append("فشار هنوز پایدار نشده (در پنجره‌های زمانی نوسان دارد)؛ منتظر تثبیت فشار")
             _exp_cfg = copy.copy(cfg)
             _exp_cfg.expiry_mode = "same_candle"
             _exp = SmartExpiryEngine(_exp_cfg).compute(candle_open_time, tf, now_ts)

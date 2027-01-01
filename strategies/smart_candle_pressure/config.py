@@ -77,14 +77,6 @@ class SmartCandleConfig:
     opportunity_horizon_sec: int = 120
     majority_pressure_mode: bool = False  # جهت فقط از فشار غالب خرید/فروش (گزینهٔ سوم شروع)
     force_demo: bool = False              # اجرای Smart روی دمو اجباری (گزینهٔ سوم شروع)
-    # کپی سیگنال‌های بخش Signals وب
-    copy_max_signal_age_sec: float = 20.0   # سیگنال قدیمی‌تر از این اجرا نمی‌شود (زمان رسیدن بررسی می‌شود)
-    copy_default_duration: int = 60
-    copy_use_signal_duration: bool = True
-    # نگاشت کد فید Signals سرور (signals/update) به جهت: {"1": "CALL", ...}
-    # پیش‌فرض = فرضیهٔ رایج (فرد=CALL، زوج=PUT)؛ خالی در دیتابیس یعنی همان پیش‌فرض.
-    copy_code_map: dict = field(default_factory=lambda: {"1": "CALL", "2": "PUT", "3": "CALL", "4": "PUT"})
-    copy_code_confirmed: bool = False  # تا تأیید نگاشت با وب/کالیبراسیون، اجرا روی واقعی ممنوع (فقط دمو)
     # مدیریت ریسک (پیش‌فرض محافظه‌کارانه؛ اجرا روی دمو)
     amount_pct: float = 0.5
     max_daily_loss_pct: float = 2.0

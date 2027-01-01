@@ -345,6 +345,25 @@ class MajorityPressureTests(unittest.TestCase):
         self.assertEqual(dec.action, "PUT", dec.reasons)
         self.assertTrue(any("فروشندگان غالب" in r for r in dec.reasons), dec.reasons)
 
+    def test_majority_blocked_when_last_closed_candle_opposite(self):
+        closed = _closed_series(step=-0.0004)  # آخرین کندل بسته نزولی
+        op = closed[-1]["close"]
+        ticks = _bull(op)                      # فشار داخل کندل صعودی است
+        cur = ticks[-1]["price"]
+        cfg = SmartCandleConfig(majority_pressure_mode=True, force_demo=True)
+        dec = _decide(cfg, ticks, op, cur, op - 0.0001, cur, closed)
+        self.assertNotEqual(dec.action, "CALL", dec.reasons)
+        self.assertTrue(any("کندل بسته‌شده مخالف" in r for r in dec.reasons), dec.reasons)
+
+    def test_majority_no_instant_entry_first_seconds_of_candle(self):
+        closed = _closed_series()
+        op = closed[-1]["close"]
+        ticks = _bull(op)[:8]  # فشار صعودی، ولی فقط ۷ ثانیه از کندل گذشته
+        cur = ticks[-1]["price"]
+        cfg = SmartCandleConfig(majority_pressure_mode=True, force_demo=True)
+        dec = _decide(cfg, ticks, op, cur, op - 0.0001, cur, closed)
+        self.assertNotEqual(dec.action, "CALL", dec.reasons)
+
     def test_weak_pressure_no_trade(self):
         closed = _closed_series()
         op = closed[-1]["close"]
@@ -462,27 +481,6 @@ class FastStartTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-class SignalParserTests(unittest.TestCase):
-    def test_parse_copy_signal_from_screenshot_shape(self):
-        from pocket_client import parse_signal_payloads, normalize_signal_asset
-        self.assertEqual(normalize_signal_asset("EUR/HUF OTC"), "EURHUF_otc")
-        self.assertEqual(normalize_signal_asset("#AAPL OTC"), "AAPL_otc")
-        out = parse_signal_payloads({"asset": "EUR/HUF OTC", "direction": "sell",
-                                     "duration": 60, "amount": 1, "id": "sig-1"})
-        self.assertEqual(len(out), 1)
-        self.assertEqual(out[0]["asset"], "EURHUF_otc")
-        self.assertEqual(out[0]["direction"], "PUT")
-        self.assertEqual(out[0]["duration"], 60)
-
-    def test_non_signal_frames_ignored(self):
-        from pocket_client import parse_signal_payloads
-        self.assertEqual(parse_signal_payloads({"candles": [{"open": 1, "close": 2}]}), [])
-        self.assertEqual(parse_signal_payloads({"event": "updateStream", "data": {"open": 1}}), [])
-        out = parse_signal_payloads([{"symbol": "GBPUSD_otc", "type": "buy", "expiry_time": 1893456000}])
-        self.assertEqual(out[0]["direction"], "CALL")
-        self.assertEqual(out[0]["expiry_ts"], 1893456000.0)
-
-
 class SmartAssetPickAndCountsTests(unittest.TestCase):
     def test_preferred_liquid_assets_first(self):
         import bot as _bot
@@ -533,320 +531,90 @@ class SmartAssetPickAndCountsTests(unittest.TestCase):
                 _bot._SMART_DATA_DIR = _old
 
 
-class CopySignalLoopTests(unittest.IsolatedAsyncioTestCase):
+
+class TickStreamTests(unittest.IsolatedAsyncioTestCase):
+    """تیک واقعی استریم: بافر updateStream و صداقت اسنپ‌شات بدون تیک معتبر."""
+
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp()
-        storage.DB_PATH = os.path.join(self.tmp, "copy_bot.db")
+        storage.DB_PATH = os.path.join(self.tmp, "tick_bot.db")
         storage.init_db()
-        self.chat = 909090
+        self.chat = 707070
         import bot
         self.bot = bot
-        self._old_data_dir = bot._SMART_DATA_DIR
-        bot._SMART_DATA_DIR = os.path.join(self.tmp, "data")
-        os.makedirs(bot._SMART_DATA_DIR, exist_ok=True)
+        bot.smart_last.pop(self.chat, None)
+        bot.smart_tasks.pop(self.chat, None)
         storage.get_user(self.chat)
-        storage.update_user(self.chat, demo_ssid="fakedemotoken1234567890", exec_account="demo")
 
-    async def asyncTearDown(self):
-        for d in (self.bot.copy_tasks, self.bot.smart_tasks, self.bot.sniper_tasks, self.bot.ai_tasks):
-            t = d.pop(self.chat, None)
-            if t and not t.done():
-                t.cancel()
-        self.bot._SMART_DATA_DIR = getattr(self, "_old_data_dir", self.bot._SMART_DATA_DIR)
-
-    def _fake_client(self, signals):
-        bot_mod = self.bot
+    async def test_update_stream_ticks_buffered_and_read(self):
+        from pocket_client import PocketClient
+        import datetime as _dt
+        pc = PocketClient()
+        handlers = {}
 
         class FakeClient:
-            simulation = False
-            connected_region = "fake"
-            signal_frames_seen = 3
+            def add_on(self, event, handler=None, **kw):
+                handlers[event] = handler
 
-            def __init__(self):
-                self.orders = []
-                self._sigs = list(signals)
+        pc._install_tick_listener(FakeClient())
+        self.assertIn("updateStream", handlers)
+        _now = time.time()
+        await handlers["updateStream"]([{"asset": "EURUSD_otc", "timestamp": _dt.datetime.fromtimestamp(_now), "value": 1.1000},
+                                        {"asset": "EURUSD_otc", "timestamp": _dt.datetime.fromtimestamp(_now + 1), "value": 1.1005}])
+        await handlers["updateStream"]([["EURUSD_otc", _now + 2, 1.1010]])
+        await handlers["updateStream"]([["EURUSD_otc", _now + 2, 1.1010]])  # تکراری دقیق حذف می‌شود
+        ticks = pc.get_ticks("EURUSD_otc", since_ts=_now - 1)
+        self.assertEqual(len(ticks), 3)
+        self.assertEqual(pc.ticks_received, 3)
+        self.assertEqual(pc.tick_stats()["total"], 3)
+        self.assertEqual(pc.tick_stats()["assets"], 1)
+        await handlers["chafor"]([{"asset": "EURUSD_otc", "value": 1.1}])
+        self.assertEqual(pc.chafor_frames_seen, 1)
 
-            async def connect(self, timeout=15):
-                return True
+    async def test_snapshot_hides_scores_without_valid_ticks(self):
+        bot = self.bot
+        bot.smart_last[self.chat] = {
+            "exec_real": False,
+            "tick_feed": {"total": 0, "assets": 0, "frames": 3, "last_age_sec": None},
+            "assets": {"EURUSD_otc": {"pressure": (50.0, 50.0), "pressure_valid": False,
+                                      "last_action": "NO_TRADE", "score_call": 8, "score_put": 3,
+                                      "last_reasons": ["رنج کندل صفر است؛ بازار مرده/داده ناقص"],
+                                      "tick_up": 0, "tick_down": 0, "tick_neutral": 5}}}
+        _t = asyncio.create_task(asyncio.sleep(30))
+        bot.smart_tasks[self.chat] = _t
+        try:
+            txt = bot._smart_snapshot_text(self.chat)
+        finally:
+            _t.cancel()
+            bot.smart_tasks.pop(self.chat, None)
+        self.assertIn("امتیاز: —", txt)
+        self.assertNotIn("CALL 8", txt)
+        self.assertIn("هیچ تیک زنده", txt)
 
-            async def disconnect(self):
-                return None
+class AccountSelectionAndStakeTests(unittest.TestCase):
+    def test_effective_real_priority(self):
+        import bot
+        self.assertTrue(bot._effective_real({"exec_account": "real", "is_demo": 1}))
+        self.assertFalse(bot._effective_real({"exec_account": "demo", "is_demo": 0}))
+        self.assertTrue(bot._effective_real({"exec_account": "", "is_demo": 0}))
+        self.assertFalse(bot._effective_real({"exec_account": "", "is_demo": 1}))
 
-            async def get_asset_catalog(self):
-                return [{"asset": "EURHUF_otc", "active": True, "payout": 85, "is_otc": True}]
-
-            async def get_balance(self, timeout=8):
-                return 10000
-
-            def pop_signals(self):
-                out, self._sigs = self._sigs, []
-                return out
-
-            async def get_candles(self, asset, tf=60, count=60, min_count=None, wait_seconds=8):
-                return [{"time": int(time.time()) - 60, "open": 1.1, "high": 1.101, "low": 1.099, "close": 1.1}]
-
-            async def place_order(self, asset, amount, direction, duration=60):
-                self.orders.append((asset, amount, direction, duration))
-                return {"ok": True, "profit": round(float(amount) * 0.85, 2), "order_id": "CPY1"}
-
-        return FakeClient()
-
-    async def _run_loop(self, fake, seconds=6):
-        class FakeBot:
-            def __init__(self):
-                self.sent = []
-                self.edited = []
-
-            async def send_message(self, chat_id, text, reply_markup=None):
-                self.sent.append(text)
-                return types.SimpleNamespace(message_id=888)
-
-            async def edit_message_text(self, text, chat_id=None, message_id=None, reply_markup=None):
-                self.edited.append(text)
-
-        app = types.SimpleNamespace(bot=FakeBot())
-        with mock.patch.object(self.bot, "_make_exec_client", lambda u: fake):
-            task = asyncio.create_task(self.bot.copy_signal_loop(self.chat, app))
-            self.bot.copy_tasks[self.chat] = task
-            deadline = time.time() + seconds
-            while time.time() < deadline:
-                if fake.orders or (self.bot.copy_last.get(self.chat) or {}).get("n_skipped"):
-                    break
-                await asyncio.sleep(0.3)
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        return app
-
-    async def test_fresh_signal_copied_with_its_duration(self):
-        sig = {"asset": "EURHUF_otc", "asset_raw": "EUR/HUF OTC", "direction": "PUT",
-               "amount": 1.0, "duration": 30, "expiry_ts": None, "remaining": None,
-               "signal_id": "fresh-1", "_received_ts": time.time()}
-        fake = self._fake_client([sig])
-        await self._run_loop(fake)
-        self.assertTrue(fake.orders, "fresh signal was not copied")
-        self.assertEqual(fake.orders[0][0], "EURHUF_otc")
-        self.assertEqual(fake.orders[0][2], "PUT")
-        self.assertEqual(fake.orders[0][3], 30)
-        rows = [t for t in storage.paper_trades(self.chat) if t.get("setup") == "copy_signal"]
-        self.assertTrue(rows)
-        self.assertEqual(rows[-1]["result"], "win")
-
-    async def test_stale_signal_skipped_by_arrival_time(self):
-        sig = {"asset": "EURHUF_otc", "asset_raw": "EUR/HUF OTC", "direction": "CALL",
-               "amount": 1.0, "duration": 60, "expiry_ts": None, "remaining": None,
-               "signal_id": "stale-1", "_received_ts": time.time() - 300}
-        fake = self._fake_client([sig])
-        await self._run_loop(fake, seconds=5)
-        self.assertEqual(fake.orders, [])
-        self.assertGreaterEqual((self.bot.copy_last.get(self.chat) or {}).get("n_skipped", 0), 1)
-
-
-    async def test_feed_transition_code1_copied_as_call_60s(self):
-        tr = {"ts": time.time(), "asset": "EURHUF_otc", "asset_raw": "EUR/HUF OTC",
-              "tf_min": 1, "code": 1, "prev_code": 0, "price": 1.1,
-              "event": "signals/update", "initial": False}
-        fake = self._fake_client([])
-        fake.pop_signal_transitions = lambda: [dict(tr)]
-        await self._run_loop(fake)
-        self.assertTrue(fake.orders, "code-1 transition was not copied")
-        self.assertEqual(fake.orders[0], ("EURHUF_otc", fake.orders[0][1], "CALL", 60))
-
-    async def test_feed_transition_blocked_on_real_until_confirmed(self):
-        storage.update_user(self.chat, real_ssid="fakerealtoken123456789012345", exec_account="real")
-        tr = {"ts": time.time(), "asset": "EURHUF_otc", "asset_raw": "EUR/HUF OTC",
-              "tf_min": 1, "code": 2, "prev_code": 0, "price": 1.1,
-              "event": "signals/update", "initial": False}
-        fake = self._fake_client([])
-        fake.pop_signal_transitions = lambda: [dict(tr)]
-        await self._run_loop(fake, seconds=4)
-        self.assertEqual(fake.orders, [])
-        self.assertGreaterEqual((self.bot.copy_last.get(self.chat) or {}).get("observer_n", 0), 1)
-
-    def test_copy_code_map_defaults_hypothesis(self):
+    def test_copy_trading_fully_removed(self):
+        import bot
+        import pocket_client
         from strategies.smart_candle_pressure.config import SmartCandleConfig
-        cfg = SmartCandleConfig()
-        self.assertEqual(cfg.copy_code_map, {"1": "CALL", "2": "PUT", "3": "CALL", "4": "PUT"})
-        self.assertFalse(cfg.copy_code_confirmed)
-        cfg2 = SmartCandleConfig.from_dict({"copy_code_map": {}})
-        self.assertEqual(cfg2.copy_code_map, {})  # ذخیرهٔ قدیمی خالی؛ bot هنگام اجرا فرضیه را جایگزین می‌کند
+        self.assertFalse(hasattr(bot, "copy_signal_loop"))
+        self.assertFalse(hasattr(bot, "copy_tasks"))
+        self.assertFalse(hasattr(pocket_client.PocketClient, "pop_signals"))
+        self.assertFalse(hasattr(pocket_client.PocketClient, "subscribe_signals"))
+        self.assertFalse(hasattr(SmartCandleConfig(), "copy_code_map"))
 
-    async def test_account_selector_demo_then_real_confirm(self):
-        # دمو: force_demo و اسلات دمو
-        cid = self.chat
-
-        class Q:
-            def __init__(self):
-                self.message = types.SimpleNamespace(chat_id=cid, message_id=42)
-                self.data = ""
-                self.edits = []
-
-            async def answer(self, *a, **k):
-                pass
-
-            async def edit_message_text(self, text, reply_markup=None, **k):
-                self.edits.append((text, reply_markup))
-
-        async def press(data):
-            q = Q()
-            q.data = data
-            ctx = types.SimpleNamespace(application=types.SimpleNamespace(bot=None), user_data={})
-            await self.bot.on_button(types.SimpleNamespace(callback_query=q), ctx)
-            return q.edits[-1] if q.edits else ("", None)
-
-        t, _ = await press("smart_acc_demo")
-        self.assertIn("دمو تنظیم شد", t)
-        self.assertEqual(storage.get_user(cid).get("exec_account"), "demo")
-        self.assertTrue(self.bot._smart_cfg(cid).force_demo)
-        t, _ = await press("smart_acc_real")
-        self.assertIn("تأیید", t)
-        self.assertEqual(storage.get_user(cid).get("exec_account"), "demo")  # هنوز عوض نشده
-        t, _ = await press("smart_acc_real_confirm")
-        self.assertIn("واقعی تنظیم شد", t)
-        self.assertEqual(storage.get_user(cid).get("exec_account"), "real")
-        self.assertFalse(self.bot._smart_cfg(cid).force_demo)
-
-
-
-class ConnectWrapperTests(unittest.IsolatedAsyncioTestCase):
-    """رگرسیون باگ «دمو/واقعی وصل نمی‌شود»: شنوندهٔ سیگنال نباید هندلر کتابخانه را بکشد."""
-
-    async def test_signal_wrapper_delegates_to_library_handler(self):
-        from pocket_client import PocketClient
-
-        class FakeSio:
-            def __init__(self):
-                self.handlers = {"/": {}}
-
-            def on(self, event, handler=None, namespace=None):
-                ns = namespace or "/"
-                self.handlers.setdefault(ns, {})[event] = handler  # assignment مثل socketio واقعی
-
-        class FakeClient:
-            def __init__(self):
-                self.sio = FakeSio()
-                self.calls = []
-
-                async def handle_new_event(event_name, data=None):
-                    self.calls.append(event_name)
-                    return "handled"
-
-                self.handle_new_event = handle_new_event
-                self.sio.on("*", handler=self.handle_new_event)
-
-        pc = PocketClient()
-        fc = FakeClient()
-        pc._install_signal_listener(fc)
-        h = fc.sio.handlers["/"]["*"]
-        r1 = await h("signal_update", {"asset": "EUR/HUF OTC", "direction": "sell", "duration": 60})
-        r2 = await h("auth/success", {"balance": 100})
-        self.assertEqual(fc.calls, ["signal_update", "auth/success"])  # هندلر اصلی هر دو را دید
-        self.assertEqual((r1, r2), ("handled", "handled"))
-        sigs = pc.pop_signals()
-        self.assertEqual(len(sigs), 1)
-        self.assertEqual(sigs[0]["direction"], "PUT")
-
-
-
-class SignalSubscribeTests(unittest.IsolatedAsyncioTestCase):
-    """رگرسیون باگ صفر سیگنال: باید signals/subscribe فرستاده شود؛ قالب واقعی camelCase پارس شود."""
-
-    def test_real_copy_signal_shape_camelcase(self):
-        from pocket_client import parse_signal_payloads
-        payload = {"symbol": "EURUSD_otc", "action": "call", "expiredAt": 1893456000,
-                   "amount": 10, "timeframe": 60, "signalId": "sig-1", "createdAt": 1893455700}
-        got = parse_signal_payloads(payload)
-        self.assertEqual(len(got), 1)
-        self.assertEqual(got[0]["direction"], "CALL")
-        self.assertEqual(got[0]["asset"], "EURUSD_otc")
-        self.assertEqual(got[0]["expiry_ts"], 1893456000.0)
-        self.assertEqual(got[0]["duration"], 60)
-        self.assertEqual(got[0]["signal_id"], "sig-1")
-
-    def test_nested_signals_list_and_own_deal_ignored(self):
-        from pocket_client import parse_signal_payloads
-        nested = {"data": {"signals": [{"asset": "EUR/HUF OTC", "direction": "sell", "duration": 60}]}}
-        got = parse_signal_payloads(nested)
-        self.assertEqual(len(got), 1)
-        self.assertEqual(got[0]["direction"], "PUT")
-        deal = {"asset": "EURUSD_otc", "command": 0, "openTime": "x", "closeTime": "y",
-                "openPrice": 1.0, "closePrice": 1.1, "percentProfit": 80}
-        self.assertEqual(parse_signal_payloads(deal), [])
-
-    async def test_subscribe_sends_event_and_wrapper_counts(self):
-        from pocket_client import PocketClient
-        pc = PocketClient()
-        sent = []
-
-        class FakeClient:
-            async def send(self, event, data=None):
-                sent.append(event)
-
-            async def handle_new_event(self, event_name=None, data=None):
-                return "handled"
-
-        class FakeSio:
-            def __init__(self):
-                self.handlers = {"/": {}}
-
-            def on(self, event, handler=None, namespace=None):
-                self.handlers.setdefault(namespace or "/", {})[event] = handler
-
-        fc = FakeClient()
-        fc.sio = FakeSio()
-        fc.sio.on("*", handler=fc.handle_new_event)
-        pc._client = fc
-        pc.simulation = False
-        self.assertTrue(await pc.subscribe_signals())
-        self.assertEqual(sent, ["signals/subscribe"])
-        self.assertTrue(pc.signals_subscribed)
-
-        pc._install_signal_listener(fc)
-        h = fc.sio.handlers["/"]["*"]
-        import json as _json
-        r = await h("signal", _json.dumps({"symbol": "GBPUSD_otc", "action": "put", "timeframe": 60, "expiredAt": 1893456000}))
-        self.assertEqual(r, "handled")                      # هندلر اصلی کتابخانه هنوز صدا زده می‌شود
-        sigs = pc.pop_signals()
-        self.assertEqual(len(sigs), 1)                      # رشتهٔ JSON هم پارس شد
-        self.assertEqual(sigs[0]["direction"], "PUT")
-        self.assertEqual(pc.frame_event_counts.get("signal"), 1)
-        self.assertTrue(any(d.startswith("signal:") for d in pc.recent_frame_descs))
-        # فریم دیل خودمان سیگنال ساخته نمی‌شود
-        await h("updateOpenedDeals", [{"asset": "EURUSD_otc", "command": 0, "openTime": "x",
-                                       "closeTime": "y", "openPrice": 1.0, "closePrice": 1.1, "percentProfit": 80}])
-        self.assertEqual(pc.pop_signals(), [])
-
-
-
-class SignalFeedTests(unittest.IsolatedAsyncioTestCase):
-    """فید واقعی سرور: signals/load و signals/update با قالب [[asset,[[tf,code]],price]]."""
-
-    def test_parse_real_feed_sample(self):
-        from pocket_client import parse_signal_feed, _decode_json_payload
-        raw = b'{"signals":[["#PFE_otc",[[5,4]],24.9807],["EURGBP_otc",[[3,2]],0.84381],["#AAPL",[[1,0]],327.93]]}'
-        rows = parse_signal_feed(_decode_json_payload(raw))
-        self.assertEqual([(r["asset"], r["tf_min"], r["code"]) for r in rows],
-                         [("PFE_otc", 5, 4), ("EURGBP_otc", 3, 2), ("AAPL", 1, 0)])
-        self.assertEqual(rows[0]["price"], 24.9807)
-
-    def test_load_seeds_state_update_transitions(self):
-        from pocket_client import PocketClient, _decode_json_payload
-        pc = PocketClient()
-        pc._register_signal_feed(_decode_json_payload(
-            b'{"signals":[["#AAPL_otc",[[1,4],[2,1]],327.93]]}'), "signals/load")
-        queued = pc.pop_signal_transitions()
-        self.assertEqual(len(queued), 2)
-        self.assertTrue(all(t["initial"] for t in queued))          # لود اولیه وارد کپی نمی‌شود
-        pc._register_signal_feed(_decode_json_payload(
-            b'{"signals":[["#AAPL_otc",[[1,2]],328.10]]}'), "signals/update")
-        queued = pc.pop_signal_transitions()
-        self.assertEqual(len(queued), 1)
-        self.assertEqual((queued[0]["code"], queued[0]["prev_code"], queued[0]["initial"]), (2, 4, False))
-        pc._register_signal_feed(_decode_json_payload(
-            b'{"signals":[["#AAPL_otc",[[1,2]],328.20]]}'), "signals/update")
-        self.assertEqual(pc.pop_signal_transitions(), [])            # بدون تغییر کد = بدون transition
+    def test_fixed_stake_one_dollar(self):
+        import bot
+        self.assertEqual(bot._stake_amount({"fixed_stake_usd": 1.0}, 247.5, 49498), 1.0)
+        self.assertEqual(bot._stake_amount({"fixed_stake_usd": 0}, 247.5, 49498), 247.5)
+        self.assertEqual(bot._stake_amount({}, 247.5, 49498), 247.5)
+        self.assertEqual(bot._stake_amount({"fixed_stake_usd": 5.0}, 100, 3.0), 3.0)
 
 
 if __name__ == "__main__":
