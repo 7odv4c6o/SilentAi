@@ -789,5 +789,35 @@ class SignalSubscribeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pc.pop_signals(), [])
 
 
+
+class SignalFeedTests(unittest.IsolatedAsyncioTestCase):
+    """فید واقعی سرور: signals/load و signals/update با قالب [[asset,[[tf,code]],price]]."""
+
+    def test_parse_real_feed_sample(self):
+        from pocket_client import parse_signal_feed, _decode_json_payload
+        raw = b'{"signals":[["#PFE_otc",[[5,4]],24.9807],["EURGBP_otc",[[3,2]],0.84381],["#AAPL",[[1,0]],327.93]]}'
+        rows = parse_signal_feed(_decode_json_payload(raw))
+        self.assertEqual([(r["asset"], r["tf_min"], r["code"]) for r in rows],
+                         [("PFE_otc", 5, 4), ("EURGBP_otc", 3, 2), ("AAPL", 1, 0)])
+        self.assertEqual(rows[0]["price"], 24.9807)
+
+    def test_load_seeds_state_update_transitions(self):
+        from pocket_client import PocketClient, _decode_json_payload
+        pc = PocketClient()
+        pc._register_signal_feed(_decode_json_payload(
+            b'{"signals":[["#AAPL_otc",[[1,4],[2,1]],327.93]]}'), "signals/load")
+        queued = pc.pop_signal_transitions()
+        self.assertEqual(len(queued), 2)
+        self.assertTrue(all(t["initial"] for t in queued))          # لود اولیه وارد کپی نمی‌شود
+        pc._register_signal_feed(_decode_json_payload(
+            b'{"signals":[["#AAPL_otc",[[1,2]],328.10]]}'), "signals/update")
+        queued = pc.pop_signal_transitions()
+        self.assertEqual(len(queued), 1)
+        self.assertEqual((queued[0]["code"], queued[0]["prev_code"], queued[0]["initial"]), (2, 4, False))
+        pc._register_signal_feed(_decode_json_payload(
+            b'{"signals":[["#AAPL_otc",[[1,2]],328.20]]}'), "signals/update")
+        self.assertEqual(pc.pop_signal_transitions(), [])            # بدون تغییر کد = بدون transition
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

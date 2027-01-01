@@ -81,6 +81,9 @@ class SmartCandleConfig:
     copy_max_signal_age_sec: float = 20.0   # سیگنال قدیمی‌تر از این اجرا نمی‌شود (زمان رسیدن بررسی می‌شود)
     copy_default_duration: int = 60
     copy_use_signal_duration: bool = True
+    # نگاشت کد فید Signals سرور (signals/update) به جهت: {"1": "CALL", ...}
+    # خالی = فقط مشاهده (کپی نمی‌شود) تا وقتی نگاشت با اسکرین‌شات وب قطعی تأیید شود.
+    copy_code_map: dict = field(default_factory=dict)
     # مدیریت ریسک (پیش‌فرض محافظه‌کارانه؛ اجرا روی دمو)
     amount_pct: float = 0.5
     max_daily_loss_pct: float = 2.0

@@ -332,6 +332,72 @@ def parse_signal_payloads(payload) -> list:
     _walk(payload)
     return out
 
+def _decode_json_payload(data):
+    """بایت/رشتهٔ JSON سرور را به شیء پایتونی برمی‌گرداند؛ ناموفق = None."""
+    if isinstance(data, (bytes, bytearray)):
+        try:
+            return json.loads(bytes(data).decode("utf-8", "ignore"))
+        except Exception:
+            return None
+    if isinstance(data, str):
+        t = data.strip()
+        if t[:1] in ("{", "["):
+            try:
+                return json.loads(t)
+            except Exception:
+                return None
+        return None
+    return data
+
+
+def parse_signal_feed(payload) -> list:
+    """فید واقعی Signals سرور (signals/load و signals/update) را پارس می‌کند.
+
+    قالب واقعی مشاهده‌شده روی سیم:
+        {"signals": [["#PFE_otc", [[5, 4]], 24.9807], ["EURGBP_otc", [[3, 2]], 0.84381], ...]}
+    یعنی هر ردیف = [نام دارایی، [[دقایق تایم‌فریم, کد سیگنال]...]، قیمت فعلی].
+    کد ۰ یعنی «بدون سیگنال» در آن تایم‌فریم؛ معنی جهت کدهای ۱..۴ هنوز با
+    اسکرین‌شات پنل وب تأیید نشده، پس این تابع فقط کد خام را برمی‌گرداند و جهت حدس نمی‌زند.
+    """
+    rows = []
+    if isinstance(payload, dict):
+        items = payload.get("signals")
+        if items is None:
+            items = payload.get("signal")
+    elif isinstance(payload, (list, tuple)):
+        items = payload
+    else:
+        items = None
+    if not isinstance(items, (list, tuple)):
+        return rows
+    for it in items:
+        if not isinstance(it, (list, tuple)) or len(it) < 2:
+            continue
+        asset_raw = it[0]
+        pairs = it[1]
+        if not isinstance(asset_raw, str) or not asset_raw.strip():
+            continue
+        if not isinstance(pairs, (list, tuple)):
+            continue
+        price = _sig_num(it[2]) if len(it) > 2 else None
+        asset = normalize_signal_asset(asset_raw)
+        if not asset:
+            continue
+        for pr in pairs:
+            if not isinstance(pr, (list, tuple)) or len(pr) < 2:
+                continue
+            try:
+                tf_min = int(float(pr[0]))
+                code = int(float(pr[1]))
+            except Exception:
+                continue
+            if tf_min <= 0:
+                continue
+            rows.append({"asset_raw": asset_raw, "asset": asset, "tf_min": tf_min,
+                         "code": code, "price": price})
+    return rows
+
+
 _SENSITIVE_KEYS = {"session", "sessiontoken", "ssid", "token", "password", "cookie", "authorization"}
 
 
@@ -397,6 +463,10 @@ class PocketClient:
         self.recent_frame_descs: list[str] = []
         self.signals_parsed_count = 0
         self.signals_subscribed = False
+        self.signal_feed_state: dict = {}
+        self.signal_transitions: list[dict] = []
+        self._transition_queue: list[dict] = []
+        self.signals_feed_frames = 0
 
     def _install_signal_listener(self, client) -> None:
         """شنوندهٔ سیگنال را دور هندلر اصلی کتابخانه می‌پیچد (بدون جایگزینی کور).
@@ -427,6 +497,11 @@ class PocketClient:
             except Exception:
                 pass
             try:
+                if _ev.lower().startswith("signals/"):
+                    _decoded = _decode_json_payload(_data)
+                    if _decoded is not None:
+                        self._register_signal_feed(_decoded, _ev)
+    # fallthrough به پارس عمومی (دیکشنری‌های سیگنال هم پوشش داده شوند)
                 _is_signal_ev = "signal" in _ev.lower()
                 if _ev not in _skip_parse_events or _is_signal_ev:
                     _pl = _data
@@ -479,6 +554,40 @@ class PocketClient:
             except Exception:
                 pass
         self.signals_subscribed = False
+
+    def _register_signal_feed(self, payload, event_name) -> None:
+        """ردیف‌های فید Signals را در state نگه می‌دارد و تغییر کدها را ثبت می‌کند.
+
+        signals/load فقط state اولیه است (سن سیگنال‌هایش نامعلوم است، پس
+        transitionهایش initial=True می‌خورند و وارد صف کپی نمی‌شوند).
+        signals/update تغییر زنده است و صف کپی از آن تغذیه می‌شود.
+        """
+        rows = parse_signal_feed(payload)
+        if not rows:
+            return
+        self.signals_feed_frames += 1
+        _initial = str(event_name or "").lower().endswith("/load")
+        _now = time.time()
+        for r in rows:
+            _key = (r["asset"], r["tf_min"])
+            _prev = self.signal_feed_state.get(_key)
+            self.signal_feed_state[_key] = r["code"]
+            if _prev != r["code"]:
+                _tr = {"ts": _now, "asset": r["asset"], "asset_raw": r["asset_raw"],
+                       "tf_min": r["tf_min"], "code": r["code"], "prev_code": _prev,
+                       "price": r["price"], "event": str(event_name or ""), "initial": _initial}
+                self.signal_transitions.append(_tr)
+                if len(self.signal_transitions) > 60:
+                    del self.signal_transitions[:-60]
+                self._transition_queue.append(_tr)
+                if len(self._transition_queue) > 200:
+                    del self._transition_queue[:-200]
+
+    def pop_signal_transitions(self) -> list[dict]:
+        """تغییرکدهای ثبت‌شده از آخرین خواندن (صف حلقهٔ کپی)."""
+        out = list(self._transition_queue)
+        self._transition_queue.clear()
+        return out
 
     def pop_signals(self) -> list[dict]:
         """سیگنال‌های دریافت‌شده از فید وب را برمی‌گرداند و بافر را خالی می‌کند."""

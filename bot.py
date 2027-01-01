@@ -40,7 +40,7 @@ from pocket_client import PocketClient, parse_auth_frame
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("bot")
-BOT_BUILD = "2027-01-01-signalfix1"
+BOT_BUILD = "2027-01-01-signalfix2"
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 tasks: dict[int, asyncio.Task] = {}
@@ -742,6 +742,13 @@ def _copy_snapshot_text(chat_id: int) -> str:
             lines.append("⏳ اشتراک Signals ارسال شده؛ هنوز فریم سیگنال پارس نشده است. شرح فریم‌های اخیر سرور زیر می‌آید تا معلوم شود سرور دقیقاً چه رویدادهایی می‌فرستد.")
         else:
             lines.append("⏳ اشتراک Signals روی این اتصال برقرار نشده است؛ بدون آن سرور سیگنالی نمی‌فرستد (لاگ سرور را ببین).")
+    _trs = [t for t in (last.get("transitions") or []) if not t.get("initial")]
+    if _trs:
+        lines.append(f"📈 تغییرهای کد Signals (فعال الان: {last.get('active_signals', 0)}):")
+        for _t in _trs[-4:]:
+            lines.append(f"• {time.strftime('%H:%M:%S', time.localtime(float(_t.get('ts') or 0)))} {_asset_display(_t.get('asset'))} ⏱{_t.get('tf_min')}دقیقه کد={_t.get('code')} قیمت={_t.get('price')}")
+    if not (last.get("code_map") or {}):
+        lines.append("👁 حالت مشاهده: فید Signals وصل است ولی نگاشت «کد ← جهت CALL/PUT» هنوز با پنل وب تأیید نشده؛ برای همین معامله‌ای کپی نمی‌شود. یک اسکرین‌شات تازه از پنل Signals مرورگر (جهت ↑/↓ و تایمر هر کارت) بفرست تا نگاشت قطعی شود و کپی خودکار فعال گردد.")
     _descs = last.get("frame_descs") or []
     if _descs:
         lines.append("🗂 آخرین فریم‌های دیده‌شده:")
@@ -768,7 +775,8 @@ async def copy_signal_loop(chat_id: int, app):
     copy_last[chat_id] = {"started": time.time(), "status": "connecting", "exec_real": _real,
                           "feed_msg": _feed_target, "feed_text": None, "n_trades": 0, "n_skipped": 0,
                           "seen_any": False, "last_signal": "", "frames_seen": 0, "subscribed": False,
-                          "n_signals_parsed": 0, "event_counts": {}, "frame_descs": []}
+                          "n_signals_parsed": 0, "event_counts": {}, "frame_descs": [],
+                          "transitions": [], "active_signals": 0, "observer_n": 0, "code_map": {}}
 
     async def _say_copy(text):
         _ft = (copy_last.get(chat_id) or {}).get("feed_msg")
@@ -822,6 +830,9 @@ async def copy_signal_loop(chat_id: int, app):
                 copy_last[chat_id]["event_counts"] = dict(getattr(client, "frame_event_counts", {}) or {})
                 copy_last[chat_id]["frame_descs"] = list(getattr(client, "recent_frame_descs", []) or [])
                 copy_last[chat_id]["subscribed"] = bool(getattr(client, "signals_subscribed", False))
+                copy_last[chat_id]["transitions"] = list(getattr(client, "signal_transitions", []) or [])
+                copy_last[chat_id]["active_signals"] = sum(1 for _v in (getattr(client, "signal_feed_state", {}) or {}).values() if _v)
+                copy_last[chat_id]["code_map"] = dict(getattr(cfg, "copy_code_map", {}) or {})
                 if time.time() - _last_sub_ts > 90:
                     _last_sub_ts = time.time()
                     try:
@@ -830,6 +841,25 @@ async def copy_signal_loop(chat_id: int, app):
                     except Exception:
                         pass
                     copy_last[chat_id]["subscribed"] = bool(getattr(client, "signals_subscribed", False))
+                try:
+                    _trs_q = client.pop_signal_transitions() if hasattr(client, "pop_signal_transitions") else []
+                except Exception:
+                    _trs_q = []
+                _code_map = dict(getattr(cfg, "copy_code_map", {}) or {})
+                for _tr in _trs_q:
+                    if _tr.get("initial") or not _tr.get("code"):
+                        continue
+                    _dir = _code_map.get(str(_tr.get("code"))) or _code_map.get(_tr.get("code"))
+                    if not _dir:
+                        copy_last[chat_id]["observer_n"] = int(copy_last[chat_id].get("observer_n", 0) or 0) + 1
+                        copy_last[chat_id]["status"] = f"👁 مشاهده: {_tr.get('asset')} ⏱{_tr.get('tf_min')}دقیقه کد={_tr.get('code')} (جهت هنوز تأیید نشده)"
+                        continue
+                    _tf_min = int(_tr.get("tf_min") or 1)
+                    _ts_tr = float(_tr.get("ts") or time.time())
+                    _sigs.append({"asset": _tr.get("asset"), "asset_raw": _tr.get("asset_raw"),
+                                  "direction": _dir, "duration": _tf_min * 60,
+                                  "expiry_ts": _ts_tr + _tf_min * 60, "_received_ts": _ts_tr,
+                                  "signal_id": f"{_tr.get('asset')}|{_tf_min}|{int(_ts_tr)}|{_tr.get('code')}"})
                 if _sigs:
                     copy_last[chat_id]["seen_any"] = True
                 for _sig in _sigs:
