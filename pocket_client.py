@@ -222,6 +222,11 @@ def _looks_like_signal(d, depth=0):
     return any(_looks_like_signal(v, depth + 1) for v in d.values() if isinstance(v, dict))
 
 
+# فرضیهٔ نگاشت کد فید Signals به جهت (کدهای فرد رو به بالا، زوج رو به پایین):
+# رایج‌ترین الگوی enum همین است (1=خرید، 2=فروش، 3=خرید قوی، 4=فروش قوی)؛
+# با کالیبراسیون روند و اسکرین‌شات وب در حال تأیید است و تا تأیید، اجرا فقط روی دمو.
+SIGNAL_CODE_MAP_HYPOTHESIS = {1: "CALL", 2: "PUT", 3: "CALL", 4: "PUT"}
+
 _SIG_DEAL_KEYS = {"opentime", "closetime", "openprice", "closeprice", "percentprofit", "percentloss"}
 
 

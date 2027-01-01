@@ -35,12 +35,12 @@ from strategies.smart_candle_pressure.tick_recorder import load_ticks
 from strategies.smart_candle_pressure.self_learning import (SelfLearningStore, build_trade_record, build_opportunity_record)
 import storage
 from analysis import analyze
-from pocket_client import PocketClient, parse_auth_frame
+from pocket_client import PocketClient, parse_auth_frame, SIGNAL_CODE_MAP_HYPOTHESIS
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("bot")
-BOT_BUILD = "2027-01-01-signalfix2"
+BOT_BUILD = "2027-01-01-signalfix3"
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 tasks: dict[int, asyncio.Task] = {}
@@ -747,8 +747,18 @@ def _copy_snapshot_text(chat_id: int) -> str:
         lines.append(f"📈 تغییرهای کد Signals (فعال الان: {last.get('active_signals', 0)}):")
         for _t in _trs[-4:]:
             lines.append(f"• {time.strftime('%H:%M:%S', time.localtime(float(_t.get('ts') or 0)))} {_asset_display(_t.get('asset'))} ⏱{_t.get('tf_min')}دقیقه کد={_t.get('code')} قیمت={_t.get('price')}")
-    if not (last.get("code_map") or {}):
-        lines.append("👁 حالت مشاهده: فید Signals وصل است ولی نگاشت «کد ← جهت CALL/PUT» هنوز با پنل وب تأیید نشده؛ برای همین معامله‌ای کپی نمی‌شود. یک اسکرین‌شات تازه از پنل Signals مرورگر (جهت ↑/↓ و تایمر هر کارت) بفرست تا نگاشت قطعی شود و کپی خودکار فعال گردد.")
+    _calib = last.get("calib") or {}
+    if _calib:
+        _parts = []
+        for _code in sorted(_calib, key=lambda x: str(x)):
+            _d = _calib[_code] or {}
+            _up, _dn = int(_d.get("up", 0) or 0), int(_d.get("down", 0) or 0)
+            if _up or _dn:
+                _parts.append(f"کد{_code}: صعودی {_up} / نزولی {_dn}")
+        if _parts:
+            lines.append("📊 کالیبراسیون روند هم‌بازه در لحظهٔ سیگنال: " + "؛ ".join(_parts))
+    if not last.get("code_confirmed"):
+        lines.append("⚠️ نگاشت جهت فعلاً فرضیه است (فرد=CALL، زوج=PUT) و با کالیبراسیون بالا + اسکرین‌شات وب در حال تأیید؛ تا تأیید، کپی فقط روی دمو اجرا می‌شود.")
     _descs = last.get("frame_descs") or []
     if _descs:
         lines.append("🗂 آخرین فریم‌های دیده‌شده:")
@@ -776,7 +786,8 @@ async def copy_signal_loop(chat_id: int, app):
                           "feed_msg": _feed_target, "feed_text": None, "n_trades": 0, "n_skipped": 0,
                           "seen_any": False, "last_signal": "", "frames_seen": 0, "subscribed": False,
                           "n_signals_parsed": 0, "event_counts": {}, "frame_descs": [],
-                          "transitions": [], "active_signals": 0, "observer_n": 0, "code_map": {}}
+                          "transitions": [], "active_signals": 0, "observer_n": 0, "code_map": {},
+                          "calib": {}, "code_confirmed": False}
 
     async def _say_copy(text):
         _ft = (copy_last.get(chat_id) or {}).get("feed_msg")
@@ -811,6 +822,172 @@ async def copy_signal_loop(chat_id: int, app):
     _seen_keys = set()
     _cat_cache = {"t": 0.0, "payouts": {}}
     _feed_last = 0.0
+    _copy_running: set = set()
+    _calib: dict = {}
+    _calib_running: set = set()
+
+    async def _calibrate_transition(_tr):
+        """روند هم‌بازه (خود تایم‌فریم سیگنال) در لحظهٔ تغییر کد را ثبت می‌کند.
+
+        سیگنال‌های Signals از روی روند/اندیکاتور ساخته می‌شوند؛ اگر کدهای
+        فرد تقریباً همیشه در روند صعودی هم‌بازه ظاهر شوند، فرضیهٔ CALL بودن
+        آن‌ها با دادهٔ واقعی تأیید می‌شود (و برعکس). نتیجه در پنل دیده می‌شود.
+        """
+        try:
+            _tf_sec = int(_tr.get("tf_min") or 1) * 60
+            _candles = await client.get_candles(_tr.get("asset"), _tf_sec, 12, min_count=6, wait_seconds=5)
+            _closes = [float(_c.get("close") or 0) for _c in (_candles or []) if _c.get("close")]
+            if len(_closes) < 6:
+                return
+            _trend = "up" if _closes[-1] > _closes[-6] else ("down" if _closes[-1] < _closes[-6] else "flat")
+            _slot = _calib.setdefault(str(_tr.get("code")), {"up": 0, "down": 0, "flat": 0})
+            _slot[_trend] = int(_slot.get(_trend, 0) or 0) + 1
+            copy_last[chat_id]["calib"] = {k: dict(v) for k, v in _calib.items()}
+            try:
+                with open(os.path.join(_SMART_DATA_DIR, "signal_code_calibration.jsonl"), "a", encoding="utf-8") as _fh:
+                    _fh.write(json.dumps({**_tr, "trend": _trend}, ensure_ascii=False, default=str) + "\n")
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    async def _process_copy_signal(_sig, _cfg_snap):
+        """پردازش یک سیگنال در تسک جدا: حلقهٔ poll برای سیگنال‌های ۱ دقیقه‌ای بلوکه نمی‌شود."""
+        try:
+            _recv = float(_sig.get("_received_ts") or time.time())
+            _age = time.time() - _recv
+            _exp = _sig.get("expiry_ts")
+            if _exp and time.time() > float(_exp):
+                copy_last[chat_id]["n_skipped"] += 1
+                copy_last[chat_id]["status"] = f"سیگنال منقضی رد شد: {_sig.get('asset')} (انقضا {_fmt_clock()})"
+                return
+            if _age > float(getattr(_cfg_snap, "copy_max_signal_age_sec", 20) or 20):
+                copy_last[chat_id]["n_skipped"] += 1
+                copy_last[chat_id]["status"] = f"سیگنال دیررسیده رد شد (سن {_age:.0f} ثانیه، سقف {float(getattr(_cfg_snap, 'copy_max_signal_age_sec', 20) or 20):g}): {_sig.get('asset')}"
+                return
+            asset = _sig.get("asset") or ""
+            direction = _sig.get("direction") or ""
+            if direction not in ("CALL", "PUT") or not asset:
+                return
+            _key = _sig.get("signal_id") or f"{asset}|{direction}|{int(_recv)}"
+            if _key in _seen_keys:
+                return
+            _seen_keys.add(_key)
+            if time.time() - _cat_cache["t"] > 60 or not _cat_cache["payouts"]:
+                try:
+                    _cat = await client.get_asset_catalog()
+                    _cat_cache["t"] = time.time()
+                    _cat_cache["payouts"] = {str(c.get("asset")): int(c.get("payout") or 0) for c in _cat}
+                except Exception:
+                    pass
+            payout = _cat_cache["payouts"].get(asset)
+            if payout is None:
+                copy_last[chat_id]["n_skipped"] += 1
+                copy_last[chat_id]["status"] = f"نماد سیگنال در کاتالوگ حساب نیست: {asset}"
+                return
+            if int(payout) < int(_cfg_snap.min_payout or 80):
+                copy_last[chat_id]["n_skipped"] += 1
+                copy_last[chat_id]["status"] = f"پرداخت سیگنال کمتر از حداقل است ({payout}٪): {asset}"
+                return
+            _dur = None
+            if getattr(_cfg_snap, "copy_use_signal_duration", True) and _sig.get("duration"):
+                _dur = int(_sig["duration"])
+            elif _exp:
+                _dur = int(float(_exp) - time.time())
+            if not _dur:
+                _dur = int(getattr(_cfg_snap, "copy_default_duration", 60) or 60)
+            if _dur < int(_cfg_snap.broker_min_expiry or 5):
+                copy_last[chat_id]["n_skipped"] += 1
+                copy_last[chat_id]["status"] = f"زمان باقی‌ماندهٔ سیگنال کافی نیست: {asset}"
+                return
+            bal = await _account_balance(client, chat_id)
+            _ok_r, _reason_r, _amount = risk_mgr.check(
+                [t for t in storage.paper_trades(chat_id, limit=300) if t.get("setup") == "copy_signal"],
+                bal, None, f"copy|{_key}", time.time())
+            if not _ok_r:
+                copy_last[chat_id]["n_skipped"] += 1
+                copy_last[chat_id]["status"] = _reason_r
+                return
+            _entry_price = 0.0
+            try:
+                _snap = await client.get_candles(asset, 60, 2, min_count=1, wait_seconds=2)
+                if _snap:
+                    _entry_price = float(_snap[-1].get("close") or 0)
+            except Exception:
+                pass
+            _mtype = sniper.classify_market(asset, str(asset).endswith("_otc"))
+            _now2 = time.time()
+            tid = storage.add_paper_trade(
+                chat_id, asset, direction, "copy_signal", 0, _amount, int(payout),
+                _entry_price, int(_now2), int(_now2 + _dur), _mtype, f"copy|{_key}",
+                [f"کپی سیگنال {_sig.get('asset_raw') or asset} | رسیده {_fmt_clock()} | مدت {_dur}ث"])
+            if tid is None:
+                return
+            copy_last[chat_id]["n_trades"] += 1
+            copy_last[chat_id]["last_signal"] = f"{_asset_display(asset)} {direction} | مدت {_dur} ثانیه | کپی در {_fmt_clock()}"
+            copy_last[chat_id]["status"] = f"در حال کپی: {_asset_display(asset)} {direction} ({_dur}ث)"
+            _txt = (
+                "📋 کپی سیگنال Pocket\n"
+                "━━━━━━━━━━━━━━━━\n"
+                f"💱 نماد: {_asset_display(asset)} ({asset})\n"
+                f"{'🟢' if direction == 'CALL' else '🔴'} جهت سیگنال: {direction}\n"
+                f"⏱ مدت معامله: {_dur} ثانیه | رسیدن سیگنال: {_fmt_clock()}\n"
+                f"💲 مبلغ: {float(_amount):.2f}$ | Payout: {int(payout)}٪\n"
+                f"💳 حساب اجرا: {_acct_label}")
+            _msg = None
+            try:
+                _msg = await app.bot.send_message(chat_id, _txt, reply_markup=_signal_keyboard(False))
+                storage.set_paper_message(tid, _msg.message_id)
+            except Exception:
+                pass
+            try:
+                _ores = await asyncio.wait_for(
+                    client.place_order(asset, _amount, direction, _dur), timeout=_dur + 120)
+            except Exception:
+                log.exception("copy place_order failed/timeout")
+                _ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
+            _now3 = time.time()
+            if _ores.get("ok"):
+                _profit = round(float(_ores.get("profit") or 0), 8)
+                _result = "win" if _profit > 0 else ("loss" if _profit < 0 else "draw")
+                storage.close_paper_trade(tid, _result, _profit, 0.0, _now3)
+                _block = (f"✅ نتیجه: WIN\n💰 سود: +{_profit:.2f}$" if _result == "win" else
+                          f"❌ نتیجه: LOSS\n💸 ضرر: {_profit:.2f}$" if _result == "loss" else
+                          "➖ نتیجه: DRAW")
+                copy_last[chat_id]["status"] = f"آخرین کپی بسته شد: {_result} ({_profit:+.2f}$)"
+            else:
+                _result = "cancelled"
+                storage.close_paper_trade(tid, "cancelled", 0.0, 0.0, _now3)
+                _block = f"❌ سفارش ثبت نشد:\n{str(_ores.get('error') or 'خطای نامشخص')[:250]}"
+                copy_last[chat_id]["status"] = "ثبت سفارش کپی ناموفق بود (لاگ سرور را ببین)"
+            if _msg is not None:
+                try:
+                    await app.bot.edit_message_text(_txt + "\n━━━━━━━━━━━━━━━━\n" + _block,
+                                                    chat_id=chat_id, message_id=_msg.message_id,
+                                                    reply_markup=_signal_keyboard(True))
+                except Exception:
+                    pass
+            if getattr(_cfg_snap, "self_learning", True):
+                try:
+                    _rec = build_trade_record(
+                        asset=asset, market_type=_mtype, direction=direction,
+                        entry_ts=_now2, entry_price=_entry_price,
+                        buy_pressure=0, sell_pressure=0, persistence={},
+                        momentum_velocity=0, volatility=None, candle_structure={},
+                        payout=int(payout), entry_state="COPY_SIGNAL", prob_win=None, ev=None,
+                        scores={}, reasons=[f"کپی سیگنال {_sig.get('asset_raw') or asset}"],
+                        mh_features={}, analysis_duration=0,
+                        price_path=[], expiration_duration=_dur,
+                        expiration_ts=_now2 + _dur, trade_result=_result)
+                    _rec["pressure_unknown"] = True
+                    _rec["signal_received_ts"] = _recv
+                    journal.append_trade(_rec)
+                except Exception:
+                    log.exception("copy journal append failed")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("copy signal process error")
     copy_last[chat_id]["status"] = "running — منتظر سیگنال تازه از بخش Signals"
     try:
         while chat_id in copy_tasks and not copy_tasks[chat_id].done():
@@ -832,7 +1009,8 @@ async def copy_signal_loop(chat_id: int, app):
                 copy_last[chat_id]["subscribed"] = bool(getattr(client, "signals_subscribed", False))
                 copy_last[chat_id]["transitions"] = list(getattr(client, "signal_transitions", []) or [])
                 copy_last[chat_id]["active_signals"] = sum(1 for _v in (getattr(client, "signal_feed_state", {}) or {}).values() if _v)
-                copy_last[chat_id]["code_map"] = dict(getattr(cfg, "copy_code_map", {}) or {})
+                copy_last[chat_id]["code_map"] = dict(getattr(cfg, "copy_code_map", {}) or {}) or {str(k): v for k, v in SIGNAL_CODE_MAP_HYPOTHESIS.items()}
+                copy_last[chat_id]["code_confirmed"] = bool(getattr(cfg, "copy_code_confirmed", False))
                 if time.time() - _last_sub_ts > 90:
                     _last_sub_ts = time.time()
                     try:
@@ -846,14 +1024,24 @@ async def copy_signal_loop(chat_id: int, app):
                 except Exception:
                     _trs_q = []
                 _code_map = dict(getattr(cfg, "copy_code_map", {}) or {})
+                if not _code_map:
+                    _code_map = {str(k): v for k, v in SIGNAL_CODE_MAP_HYPOTHESIS.items()}
                 for _tr in _trs_q:
                     if _tr.get("initial") or not _tr.get("code"):
                         continue
                     _dir = _code_map.get(str(_tr.get("code"))) or _code_map.get(_tr.get("code"))
                     if not _dir:
                         copy_last[chat_id]["observer_n"] = int(copy_last[chat_id].get("observer_n", 0) or 0) + 1
-                        copy_last[chat_id]["status"] = f"👁 مشاهده: {_tr.get('asset')} ⏱{_tr.get('tf_min')}دقیقه کد={_tr.get('code')} (جهت هنوز تأیید نشده)"
+                        copy_last[chat_id]["status"] = f"👁 مشاهده: {_tr.get('asset')} ⏱{_tr.get('tf_min')}دقیقه کد={_tr.get('code')} (جهت در نگاشت نیست)"
                         continue
+                    if _real and not getattr(cfg, "copy_code_confirmed", False):
+                        copy_last[chat_id]["observer_n"] = int(copy_last[chat_id].get("observer_n", 0) or 0) + 1
+                        copy_last[chat_id]["status"] = "⚠️ نگاشت جهت هنوز تأیید نشده؛ روی حساب واقعی کپی نمی‌شود (فقط دمو)"
+                        continue
+                    if len(_calib_running) < 3:
+                        _kb = asyncio.create_task(_calibrate_transition(_tr))
+                        _calib_running.add(_kb)
+                        _kb.add_done_callback(_calib_running.discard)
                     _tf_min = int(_tr.get("tf_min") or 1)
                     _ts_tr = float(_tr.get("ts") or time.time())
                     _sigs.append({"asset": _tr.get("asset"), "asset_raw": _tr.get("asset_raw"),
@@ -863,139 +1051,13 @@ async def copy_signal_loop(chat_id: int, app):
                 if _sigs:
                     copy_last[chat_id]["seen_any"] = True
                 for _sig in _sigs:
-                    _recv = float(_sig.get("_received_ts") or time.time())
-                    _age = time.time() - _recv
-                    _exp = _sig.get("expiry_ts")
-                    if _exp and time.time() > float(_exp):
+                    if len(_copy_running) >= 4:
                         copy_last[chat_id]["n_skipped"] += 1
-                        copy_last[chat_id]["status"] = f"سیگنال منقضی رد شد: {_sig.get('asset')} (انقضا {_fmt_clock()})"
+                        copy_last[chat_id]["status"] = "ظرفیت هم‌زمان کپی پر است (۴ معامله)؛ سیگنال رد شد"
                         continue
-                    if _age > float(getattr(cfg, "copy_max_signal_age_sec", 20) or 20):
-                        copy_last[chat_id]["n_skipped"] += 1
-                        copy_last[chat_id]["status"] = f"سیگنال دیررسیده رد شد (سن {_age:.0f} ثانیه، سقف {float(getattr(cfg, 'copy_max_signal_age_sec', 20) or 20):g}): {_sig.get('asset')}"
-                        continue
-                    if storage.get_open_paper_trade(chat_id):
-                        copy_last[chat_id]["n_skipped"] += 1
-                        copy_last[chat_id]["status"] = "معاملهٔ باز وجود دارد؛ سیگنال کپی نشد"
-                        continue
-                    asset = _sig.get("asset") or ""
-                    direction = _sig.get("direction") or ""
-                    if direction not in ("CALL", "PUT") or not asset:
-                        continue
-                    _key = _sig.get("signal_id") or f"{asset}|{direction}|{int(_recv)}"
-                    if _key in _seen_keys:
-                        continue
-                    _seen_keys.add(_key)
-                    if time.time() - _cat_cache["t"] > 60 or not _cat_cache["payouts"]:
-                        try:
-                            _cat = await client.get_asset_catalog()
-                            _cat_cache = {"t": time.time(), "payouts": {str(c.get("asset")): int(c.get("payout") or 0) for c in _cat}}
-                        except Exception:
-                            pass
-                    payout = _cat_cache["payouts"].get(asset)
-                    if payout is None:
-                        copy_last[chat_id]["n_skipped"] += 1
-                        copy_last[chat_id]["status"] = f"نماد سیگنال در کاتالوگ حساب نیست: {asset}"
-                        continue
-                    if int(payout) < int(cfg.min_payout or 80):
-                        copy_last[chat_id]["n_skipped"] += 1
-                        copy_last[chat_id]["status"] = f"پرداخت سیگنال کمتر از حداقل است ({payout}٪): {asset}"
-                        continue
-                    _dur = None
-                    if getattr(cfg, "copy_use_signal_duration", True) and _sig.get("duration"):
-                        _dur = int(_sig["duration"])
-                    elif _exp:
-                        _dur = int(float(_exp) - time.time())
-                    if not _dur:
-                        _dur = int(getattr(cfg, "copy_default_duration", 60) or 60)
-                    if _dur < int(cfg.broker_min_expiry or 5):
-                        copy_last[chat_id]["n_skipped"] += 1
-                        copy_last[chat_id]["status"] = f"زمان باقی‌ماندهٔ سیگنال کافی نیست: {asset}"
-                        continue
-                    bal = await _account_balance(client, chat_id)
-                    _ok_r, _reason_r, _amount = risk_mgr.check(
-                        [t for t in storage.paper_trades(chat_id, limit=300) if t.get("setup") == "copy_signal"],
-                        bal, None, f"copy|{_key}", time.time())
-                    if not _ok_r:
-                        copy_last[chat_id]["n_skipped"] += 1
-                        copy_last[chat_id]["status"] = _reason_r
-                        continue
-                    _entry_price = 0.0
-                    try:
-                        _snap = await client.get_candles(asset, 60, 2, min_count=1, wait_seconds=3)
-                        if _snap:
-                            _entry_price = float(_snap[-1].get("close") or 0)
-                    except Exception:
-                        pass
-                    _mtype = sniper.classify_market(asset, str(asset).endswith("_otc"))
-                    _now2 = time.time()
-                    tid = storage.add_paper_trade(
-                        chat_id, asset, direction, "copy_signal", 0, _amount, int(payout),
-                        _entry_price, int(_now2), int(_now2 + _dur), _mtype, f"copy|{_key}",
-                        [f"کپی سیگنال {_sig.get('asset_raw') or asset} | رسیده {_fmt_clock()} | مدت {_dur}ث"])
-                    if tid is None:
-                        continue
-                    copy_last[chat_id]["n_trades"] += 1
-                    copy_last[chat_id]["last_signal"] = f"{_asset_display(asset)} {direction} | مدت {_dur} ثانیه | کپی در {_fmt_clock()}"
-                    copy_last[chat_id]["status"] = f"در حال کپی: {_asset_display(asset)} {direction} ({_dur}ث)"
-                    _txt = (
-                        "📋 کپی سیگنال Pocket\n"
-                        "━━━━━━━━━━━━━━━━\n"
-                        f"💱 نماد: {_asset_display(asset)} ({asset})\n"
-                        f"{'🟢' if direction == 'CALL' else '🔴'} جهت سیگنال: {direction}\n"
-                        f"⏱ مدت معامله: {_dur} ثانیه | رسیدن سیگنال: {_fmt_clock()}\n"
-                        f"💲 مبلغ: {float(_amount):.2f}$ | Payout: {int(payout)}٪\n"
-                        f"💳 حساب اجرا: {_acct_label}")
-                    _msg = None
-                    try:
-                        _msg = await app.bot.send_message(chat_id, _txt, reply_markup=_signal_keyboard(False))
-                        storage.set_paper_message(tid, _msg.message_id)
-                    except Exception:
-                        pass
-                    try:
-                        _ores = await asyncio.wait_for(
-                            client.place_order(asset, _amount, direction, _dur), timeout=_dur + 120)
-                    except Exception:
-                        log.exception("copy place_order failed/timeout")
-                        _ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
-                    _now3 = time.time()
-                    if _ores.get("ok"):
-                        _profit = round(float(_ores.get("profit") or 0), 8)
-                        _result = "win" if _profit > 0 else ("loss" if _profit < 0 else "draw")
-                        storage.close_paper_trade(tid, _result, _profit, 0.0, _now3)
-                        _block = (f"✅ نتیجه: WIN\n💰 سود: +{_profit:.2f}$" if _result == "win" else
-                                  f"❌ نتیجه: LOSS\n💸 ضرر: {_profit:.2f}$" if _result == "loss" else
-                                  "➖ نتیجه: DRAW")
-                        copy_last[chat_id]["status"] = f"آخرین کپی بسته شد: {_result} ({_profit:+.2f}$)"
-                    else:
-                        _result = "cancelled"
-                        storage.close_paper_trade(tid, "cancelled", 0.0, 0.0, _now3)
-                        _block = f"❌ سفارش ثبت نشد:\n{str(_ores.get('error') or 'خطای نامشخص')[:250]}"
-                        copy_last[chat_id]["status"] = "ثبت سفارش کپی ناموفق بود (لاگ سرور را ببین)"
-                    if _msg is not None:
-                        try:
-                            await app.bot.edit_message_text(_txt + "\n━━━━━━━━━━━━━━━━\n" + _block,
-                                                            chat_id=chat_id, message_id=_msg.message_id,
-                                                            reply_markup=_signal_keyboard(True))
-                        except Exception:
-                            pass
-                    if getattr(cfg, "self_learning", True):
-                        try:
-                            _rec = build_trade_record(
-                                asset=asset, market_type=_mtype, direction=direction,
-                                entry_ts=_now2, entry_price=_entry_price,
-                                buy_pressure=0, sell_pressure=0, persistence={},
-                                momentum_velocity=0, volatility=None, candle_structure={},
-                                payout=int(payout), entry_state="COPY_SIGNAL", prob_win=None, ev=None,
-                                scores={}, reasons=[f"کپی سیگنال {_sig.get('asset_raw') or asset}"],
-                                mh_features={}, analysis_duration=0,
-                                price_path=[], expiration_duration=_dur,
-                                expiration_ts=_now2 + _dur, trade_result=_result)
-                            _rec["pressure_unknown"] = True
-                            _rec["signal_received_ts"] = _recv
-                            journal.append_trade(_rec)
-                        except Exception:
-                            log.exception("copy journal append failed")
+                    _ct = asyncio.create_task(_process_copy_signal(_sig, cfg))
+                    _copy_running.add(_ct)
+                    _ct.add_done_callback(_copy_running.discard)
                 if time.time() - _feed_last >= 3:
                     _feed_last = time.time()
                     await _feed_send(app, chat_id, "copy", _copy_snapshot_text(chat_id))

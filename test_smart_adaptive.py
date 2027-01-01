@@ -643,6 +643,36 @@ class CopySignalLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.orders, [])
         self.assertGreaterEqual((self.bot.copy_last.get(self.chat) or {}).get("n_skipped", 0), 1)
 
+
+    async def test_feed_transition_code1_copied_as_call_60s(self):
+        tr = {"ts": time.time(), "asset": "EURHUF_otc", "asset_raw": "EUR/HUF OTC",
+              "tf_min": 1, "code": 1, "prev_code": 0, "price": 1.1,
+              "event": "signals/update", "initial": False}
+        fake = self._fake_client([])
+        fake.pop_signal_transitions = lambda: [dict(tr)]
+        await self._run_loop(fake)
+        self.assertTrue(fake.orders, "code-1 transition was not copied")
+        self.assertEqual(fake.orders[0], ("EURHUF_otc", fake.orders[0][1], "CALL", 60))
+
+    async def test_feed_transition_blocked_on_real_until_confirmed(self):
+        storage.update_user(self.chat, real_ssid="fakerealtoken123456789012345", exec_account="real")
+        tr = {"ts": time.time(), "asset": "EURHUF_otc", "asset_raw": "EUR/HUF OTC",
+              "tf_min": 1, "code": 2, "prev_code": 0, "price": 1.1,
+              "event": "signals/update", "initial": False}
+        fake = self._fake_client([])
+        fake.pop_signal_transitions = lambda: [dict(tr)]
+        await self._run_loop(fake, seconds=4)
+        self.assertEqual(fake.orders, [])
+        self.assertGreaterEqual((self.bot.copy_last.get(self.chat) or {}).get("observer_n", 0), 1)
+
+    def test_copy_code_map_defaults_hypothesis(self):
+        from strategies.smart_candle_pressure.config import SmartCandleConfig
+        cfg = SmartCandleConfig()
+        self.assertEqual(cfg.copy_code_map, {"1": "CALL", "2": "PUT", "3": "CALL", "4": "PUT"})
+        self.assertFalse(cfg.copy_code_confirmed)
+        cfg2 = SmartCandleConfig.from_dict({"copy_code_map": {}})
+        self.assertEqual(cfg2.copy_code_map, {})  # ذخیرهٔ قدیمی خالی؛ bot هنگام اجرا فرضیه را جایگزین می‌کند
+
     async def test_account_selector_demo_then_real_confirm(self):
         # دمو: force_demo و اسلات دمو
         cid = self.chat
