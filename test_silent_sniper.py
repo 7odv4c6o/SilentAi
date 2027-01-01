@@ -267,6 +267,7 @@ class StorageAndBotTests(unittest.IsolatedAsyncioTestCase):
                 "closed_last": m1[-1]}
         # تأخیر ورود در تست با زمان واقعی قابل اعمال نیست؛ entry_ts مصنوعی قدیمی است و delay=None می‌شود
         app = types.SimpleNamespace(bot=FakeBot())
+        storage.update_user(cid, timed_entry=0)
         u = storage.get_user(cid)
         tid = await bot._open_account_trade(app, cid, u, scan, FakeClient())
         self.assertIsNotNone(tid)

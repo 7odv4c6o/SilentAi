@@ -100,7 +100,7 @@ class TradeModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_ai_loop_opens_account_trade(self):
         bot = self.bot
         storage.update_user(self.chat, ai_google_key="AIzaFAKEKEY1234567890",
-                            demo_ssid="fakedemotoken1234567890", ai_min_conf=70, ai_prefilter=0)
+                            demo_ssid="fakedemotoken1234567890", ai_min_conf=70, ai_prefilter=0, timed_entry=0)
 
         class FakeClient:
             simulation = False

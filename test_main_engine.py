@@ -128,7 +128,7 @@ class MainEngineTests(unittest.IsolatedAsyncioTestCase):
     async def _open_with_ai(self, chat, ai_verdict):
         from test_silent_sniper import make_m1_setup1, htf_series
         storage.update_user(chat, ai_google_key="AIzaFAKEKEY1234567890",
-                            main_engine="sniper", ai_gate=1, ai_auto_analyze=0)
+                            main_engine="sniper", ai_gate=1, ai_auto_analyze=0, timed_entry=0)
         m1 = make_m1_setup1()
         shift = (int(_time.time()) // 60 * 60) - m1[-1]["time"]
         m1 = [dict(c, time=c["time"] + shift) for c in m1]

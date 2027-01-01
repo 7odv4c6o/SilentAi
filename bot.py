@@ -289,6 +289,8 @@ def _sniper_settings_keyboard(u: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(f"⚡ سطح تحلیل: {_level_cfg(u)[2]} ↻", callback_data="sniper_level")],
         [InlineKeyboardButton(f"📡 پایش زنده روی هر ارز: {'✅ روشن' if int(u.get('live_feed', 1) or 0) else '❌ خاموش'} ↻",
                               callback_data="sniper_feed")],
+        [InlineKeyboardButton(f"⏰ ورود دقیق سرِ کندل (Auto-close): {'✅ روشن' if int(u.get('timed_entry', 1) or 0) else '❌ خاموش'} ↻",
+                              callback_data="sniper_timed")],
         [InlineKeyboardButton("🔍 تحلیل لحظه‌ای بازار", callback_data="sniper_scan")],
         [InlineKeyboardButton("🎯 پنل استراتژی", callback_data="sniper_panel"),
          InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
@@ -440,6 +442,7 @@ def _sniper_panel_text(chat_id: int, u: dict) -> str:
         f"ستاپ ۲ (Trend Compression): {'✅ فعال' if u.get('sniper_setup2', 1) else '❌ غیرفعال'}\n"
         f"⚡ سطح تحلیل: {_level_cfg(u)[2]}\n"
         f"📡 پایش زنده روی هر ارز: {'✅ روشن' if int(u.get('live_feed', 1) or 0) else '❌ خاموش'}\n"
+        f"⏰ ورود دقیق سرِ کندل: {'✅ روشن' if int(u.get('timed_entry', 1) or 0) else '❌ خاموش'}\n"
         "تایم‌فریم‌ها: M1 ورودی | M5 تأیید | M15 روند\n"
         "انقضا: ثابت ۶۰ ثانیه | مارتینگل: غیرفعال | Repaint: غیرفعال\n"
         f"حداقل Payout اسکن: {max(80, int(u.get('min_payout', 90) or 80))}٪\n"
@@ -660,6 +663,24 @@ def _entry_info(scan: dict):
             "entry_ts": int(entry_ts), "delay": delay, "conf_time": int(ct) if ct else None}
 
 
+def _entry_schedule(now_ts: float, timed: int):
+    """زمان‌بندی ورود دقیق سرِ کندل: Auto-close دقیقاً روی مرز دقیقه.
+
+    برمی‌گرداند: (ثانیه انتظار تا سر کندل بعد, مدت معامله, ابتدای کندل ورود)
+    - timed خاموش: بدون انتظار، مدت ۶۰ ثانیه از همین لحظه.
+    - timed روشن: اگر هنوز ابتدای کندل است (≤۱۵ ثانیه گذشته) همین حالا با مدتِ
+      باقی‌مانده تا پایان کندل؛ وگرنه صبر تا کندل بعد و ورود سرِ آن.
+    """
+    boundary = int(now_ts // 60 * 60)
+    if not timed:
+        return 0.0, 60, boundary
+    sec = now_ts - boundary
+    if sec > 15:
+        return (60.0 - sec), 60, boundary + 60
+    return 0.0, max(5, int(round(boundary + 60 - now_ts))), boundary
+
+
+
 def _sniper_signal_text(tr: dict, analysis: dict | None = None, result_block: str | None = None) -> str:
     direction = tr.get("direction") or (analysis or {}).get("direction") or "-"
     arrow = "🟢" if direction == "CALL" else "🔴"
@@ -731,7 +752,7 @@ async def _open_account_trade(app, chat_id: int, u: dict, scan: dict, client, ai
     """
     res = scan["analysis"]
     info = _entry_info(scan)
-    if info["delay"] is not None and info["delay"] > 45:
+    if not int(u.get("timed_entry", 1) or 0) and info["delay"] is not None and info["delay"] > 45:
         storage.add_sniper_rejection(chat_id, scan["asset"], res.get("setup"), res.get("direction"),
                                      res.get("score", 0), scan.get("payout", 0),
                                      [f"Entry delay {info['delay']:.1f}s > 45s"] + list(res.get("rejections") or []))
@@ -767,6 +788,19 @@ async def _open_account_trade(app, chat_id: int, u: dict, scan: dict, client, ai
                                                  + list(res.get("rejections") or []))
                     log.info("trade %s %s با AI Gate رد شد: AI=%s Sniper=%s", chat_id, scan["asset"], _vdir, _sdir)
                     return None
+    _timed = int(u.get("timed_entry", 1) or 0)
+    _wait_s, _duration, _entry_boundary = _entry_schedule(time.time(), _timed)
+    if _timed and info["conf_time"] is not None and (_entry_boundary - int(info["conf_time"])) > 150:
+        storage.add_sniper_rejection(chat_id, scan["asset"], res.get("setup"), res.get("direction"),
+                                     res.get("score", 0), scan.get("payout", 0),
+                                     [f"سیگنال کهنه شد؛ ورود سرِ کندل ممکن نیست ({_entry_boundary - int(info['conf_time'])}s)"]
+                                     + list(res.get("rejections") or []))
+        log.info("trade %s %s رد شد: سیگنال کهنه برای ورود سرِ کندل", chat_id, scan["asset"])
+        return None
+    if _wait_s > 0:
+        log.info("trade %s %s ورود سرِ کندل: %.0f ثانیه انتظار تا ابتدای کندل بعد", chat_id, scan["asset"], _wait_s)
+        await asyncio.sleep(_wait_s)
+    info["entry_ts"] = _entry_boundary
     conf_key = info["conf_time"] if info["conf_time"] is not None else info["entry_ts"]
     signal_key = f"{scan['asset']}|{res.get('setup')}|{res.get('direction')}|{conf_key}"
     tid = storage.add_paper_trade(
@@ -798,7 +832,7 @@ async def _open_account_trade(app, chat_id: int, u: dict, scan: dict, client, ai
     # ثبت سفارش واقعی روی حساب
     try:
         ores = await asyncio.wait_for(
-            client.place_order(scan["asset"], risk["amount"], res.get("direction"), 60), timeout=170)
+            client.place_order(scan["asset"], risk["amount"], res.get("direction"), _duration), timeout=170)
     except Exception:
         log.exception("place_order failed/timeout")
         ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
@@ -1176,6 +1210,11 @@ async def ai_trade_loop(chat_id: int, app):
                     now = time.time()
                     entry_ts = int(et) if (et is not None and abs(int(et) - now) <= 7200) else int(now // 60 * 60)
                     entry_price = float(forming.get("open") or 0)
+                    _timed_ai = int(u.get("timed_entry", 1) or 0)
+                    _wait_ai, _dur_ai, _entry_b_ai = _entry_schedule(time.time(), _timed_ai)
+                    if _wait_ai > 0:
+                        await asyncio.sleep(_wait_ai)
+                    entry_ts = _entry_b_ai
                     reasons = [f"AI verdict: {vdir} (confidence {conf})", str(v.get("summary_fa") or "")]
                     reasons += [str(x) for x in (v.get("reasons_fa") or [])]
                     signal_key = f"{r['asset']}|ai|{vdir}|{r.get('conf_time')}"
@@ -1202,7 +1241,7 @@ async def ai_trade_loop(chat_id: int, app):
                         try:
                             _bal0 = (sniper_last.get(chat_id, {}) or {}).get("exec_balance")
                             _ores = await asyncio.wait_for(
-                                exec_client.place_order(r["asset"], risk["amount"], vdir, 60), timeout=170)
+                                exec_client.place_order(r["asset"], risk["amount"], vdir, _dur_ai), timeout=170)
                         except Exception:
                             log.exception("ai place_order failed/timeout")
                             _ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
@@ -1788,6 +1827,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 f"ستاپ ۱ (Liquidity Sweep): {'✅ فعال' if uu.get('sniper_setup1', 1) else '❌ غیرفعال'}\n"
                 f"ستاپ ۲ (Trend Compression): {'✅ فعال' if uu.get('sniper_setup2', 1) else '❌ غیرفعال'}\n"
                 f"حداقل Payout اسکن: {max(80, int(uu.get('min_payout', 90) or 80))}٪ (کمتر از ۸۰٪ طبق قوانین رد می‌شود)\n"
+                f"⏰ ورود دقیق سرِ کندل: {'✅' if int(uu.get('timed_entry', 1) or 0) else '❌'}\n"
                 "M1/M5/M15 | انقضا ۶۰ ثانیه | مارتینگل غیرفعال | Repaint غیرفعال\n"
                 f"⚡ سطح تحلیل: {_level_cfg(u)[2]}\n"
                 "امتیاز ورود: حداقل ۹۰/۱۰۰ — امتیاز احتمال برد نیست.",
@@ -1808,6 +1848,16 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 f"📡 پایش زنده روی هر ارز: {'✅ روشن شد' if int(uu.get('live_feed', 1) or 0) else '❌ خاموش شد'}.\n"
                 "وقتی تحلیل در حال اجراست، حرکت بین ارزها و نتیجه هر تحلیل در یک پیام زنده همین چت نمایش داده می‌شود.",
                 reply_markup=_sniper_settings_keyboard(uu))
+
+        elif d == "sniper_timed":
+            storage.update_user(chat_id, timed_entry=0 if int(u.get("timed_entry", 1) or 0) else 1)
+            uu = storage.get_user(chat_id)
+            await safe_edit(q,
+                f"⏰ ورود دقیق سرِ کندل: {'✅ روشن شد' if int(uu.get('timed_entry', 1) or 0) else '❌ خاموش شد'}.\n"
+                "با حالت روشن، ترید سرِ ابتدای کندل M1 ثبت می‌شود و Auto-close دقیقاً روی مرز دقیقه است؛ "
+                "اگر تحلیل وسط کندل تمام شود، بات صبر می‌کند تا کندل بعد به‌جای ورود در لحظهٔ نامناسب.",
+                reply_markup=_sniper_settings_keyboard(uu))
+
 
         elif d == "sniper_level":
             _order = ["strict", "balanced", "fast"]
