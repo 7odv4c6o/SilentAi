@@ -236,6 +236,12 @@ class StorageAndBotTests(unittest.IsolatedAsyncioTestCase):
 
         class FakeClient:
             simulation = False
+
+            async def get_balance(self, timeout=8):
+                return 1000
+
+            async def place_order(self, asset, amount, direction, duration=60):
+                return {"ok": True, "profit": 9.2, "order_id": "T1"}
             async def get_candles(self, asset, tf=60, count=60, min_count=None, wait_seconds=8):
                 et = state.get("entry_time")
                 base = state.get("entry_open", 1.11)
@@ -262,22 +268,17 @@ class StorageAndBotTests(unittest.IsolatedAsyncioTestCase):
         # تأخیر ورود در تست با زمان واقعی قابل اعمال نیست؛ entry_ts مصنوعی قدیمی است و delay=None می‌شود
         app = types.SimpleNamespace(bot=FakeBot())
         u = storage.get_user(cid)
-        tid = await bot._open_paper_trade(app, cid, u, scan)
+        tid = await bot._open_account_trade(app, cid, u, scan, FakeClient())
         self.assertIsNotNone(tid)
         self.assertEqual(len(app.bot.sent), 1)
         self.assertIn("SILENT SNIPER V1", app.bot.sent[0][1])
         self.assertIn("CALL", app.bot.sent[0][1])
         self.assertIsNotNone(app.bot.sent[0][2].inline_keyboard[0][0].url)  # دکمه لینک بازار
-        _op = storage.get_open_paper_trade(cid)
-        state["entry_time"] = int(float(_op["entry_time"]))
-        state["entry_open"] = float(_op["entry_price"])
-        _conn = _sq.connect(storage.DB_PATH)  # در تست، انقضا را گذشته می‌کنیم تا بسته شود
-        _conn.execute("UPDATE paper_trades SET expiry_time = entry_time - 1 WHERE id = ?", (tid,))
-        _conn.commit(); _conn.close()
-        await bot._close_due_paper_trades(FakeClient(), cid, app)
         self.assertEqual(len(app.bot.edited), 1)
         self.assertIn("WIN", app.bot.edited[0][0])
-        self.assertGreater(storage.paper_balance(cid), 1000.0)
+        _tr = storage.paper_trades(cid)[0]
+        self.assertEqual(_tr["result"], "win")
+        self.assertAlmostEqual(float(_tr["profit"]), 9.2)
 
     async def test_sniper_panel_callbacks(self):
         bot = self.bot
@@ -302,7 +303,7 @@ class StorageAndBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(storage.get_user(cid)["sniper_setup2"], 0)
         await press("sniper_pay85")
         self.assertEqual(storage.get_user(cid)["min_payout"], 85)
-        self.assertIn("موجودی آزمایشی", await press("sniper_balance"))
+        self.assertIn("حساب اجرا", await press("sniper_balance"))
         await press("sniper_setbal_1000")
         self.assertAlmostEqual(storage.paper_balance(cid), 1000.0)
         self.assertIn("آمار", await press("sniper_stats"))

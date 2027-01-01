@@ -97,7 +97,7 @@ class TradeModeTests(unittest.IsolatedAsyncioTestCase):
         await self.press("ai_minconf")
         self.assertEqual(storage.get_user(self.chat)["ai_min_conf"], 70)
 
-    async def test_ai_loop_opens_paper_trade(self):
+    async def test_ai_loop_opens_account_trade(self):
         bot = self.bot
         storage.update_user(self.chat, ai_google_key="AIzaFAKEKEY1234567890",
                             demo_ssid="fakedemotoken1234567890", ai_min_conf=70, ai_prefilter=0)
@@ -111,6 +111,12 @@ class TradeModeTests(unittest.IsolatedAsyncioTestCase):
 
             async def disconnect(self):
                 return None
+
+            async def get_balance(self, timeout=8):
+                return 1000
+
+            async def place_order(self, asset, amount, direction, duration=60):
+                return {"ok": True, "profit": 9.2, "order_id": "T1"}
 
             async def get_asset_catalog(self):
                 return [{"asset": "EURUSD_otc", "active": True, "payout": 92, "is_otc": True}]
@@ -154,7 +160,8 @@ class TradeModeTests(unittest.IsolatedAsyncioTestCase):
             deadline = _time.time() + 10
             trade = None
             while _time.time() < deadline:
-                trade = storage.get_open_paper_trade(self.chat)
+                rows = [t for t in storage.paper_trades(self.chat) if t.get("setup") == "ai"]
+                trade = rows[-1] if rows else None
                 if trade:
                     break
                 await asyncio.sleep(0.2)

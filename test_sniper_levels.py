@@ -136,11 +136,11 @@ class BotLevelTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bot, "_htf_trends", fake_htf), \
                 mock.patch.object(bot, "_sniper_scan_m1", fake_scan):
             strict_res = await bot._sniper_collect(FakeClient(), u, {})
-            self.assertEqual(strict_res["aligned"], 0)   # M15 خنثی => در strict اسکن نمی‌شود
-            self.assertEqual(scanned, [])
+            self.assertEqual(strict_res["aligned"], 0)   # M15 خنثی => در strict هم‌جهت نیست
+            self.assertEqual(len(scanned), 2)            # ولی هر دو ارز اسکن عمیق M1 می‌شوند
             storage.update_user(self.chat, sniper_level="fast")
             fast_res = await bot._sniper_collect(FakeClient(), storage.get_user(self.chat), {})
-            self.assertEqual(fast_res["aligned"], 2)     # در fast هر دو اسکن می‌شوند
+            self.assertEqual(fast_res["aligned"], 2)     # در fast هر دو هم‌جهت‌اند
             self.assertEqual(len(fast_res["scans"]), 2)
             self.assertIn("duration", fast_res)
             self.assertGreaterEqual(fast_res["duration"], 0)

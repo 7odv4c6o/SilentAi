@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, ConversationHandler, MessageHandler, filters)
 
@@ -147,7 +148,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"حالت انتخاب ارز: خودکار — فقط payout بالا (پیش‌فرض ≥۹۰٪، قابل تغییر در ⚙️ تنظیمات)\n\n"
         "⚠️ اول حتماً در دمو تست کن. هیچ رباتی سود تضمینی ندارد.\n"
         "برای اتصال، از دکمه «اضافه کردن اکانت» فریم auth دمو و واقعی را بفرست (جدا ذخیره می‌شوند).\n"
-        "🎯 موتور جدید Silent Sniper V1 (تحلیل آزمایشی M1/M5/M15) هم در منوی اصلی اضافه شده است.",
+        "🎯 موتور جدید Silent Sniper V1 (تحلیل خودکار M1/M5/M15) هم در منوی اصلی اضافه شده است.",
         reply_markup=main_menu(u))
 
 
@@ -230,7 +231,7 @@ async def trade_loop(chat_id: int, app):
         await app.bot.send_message(chat_id, "⏹ ترید خودکار متوقف شد.")
 
 
-# ---------- Silent Sniper V1 (Paper Trading) ----------
+# ---------- Silent Sniper V1 (Live Execution) ----------
 def _fmt_ts(ts) -> str:
     try:
         return datetime.fromtimestamp(float(ts), tz=TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -263,7 +264,7 @@ def _sniper_keyboard(u: dict) -> InlineKeyboardMarkup:
          InlineKeyboardButton("🔴 توقف تحلیل", callback_data="sniper_stop")],
         [InlineKeyboardButton("🎯 تنظیمات استراتژی", callback_data="sniper_settings"),
          InlineKeyboardButton("📊 وضعیت بازار", callback_data="sniper_status")],
-        [InlineKeyboardButton("💰 موجودی آزمایشی", callback_data="sniper_balance"),
+        [InlineKeyboardButton("💳 حساب اجرا و موجودی", callback_data="sniper_balance"),
          InlineKeyboardButton("📈 آمار معاملات", callback_data="sniper_stats")],
         [InlineKeyboardButton("📜 تاریخچه معاملات", callback_data="sniper_history"),
          InlineKeyboardButton("🧠 دلیل ورود", callback_data="sniper_reason")],
@@ -294,13 +295,19 @@ def _sniper_settings_keyboard(u: dict) -> InlineKeyboardMarkup:
     ])
 
 
-def _sniper_capital_keyboard() -> InlineKeyboardMarkup:
+def _sniper_capital_keyboard(u: dict | None = None) -> InlineKeyboardMarkup:
+    real = ((u or {}).get("exec_account") or "demo") == "real"
+    pct = float((u or {}).get("stake_pct", 1.0) or 1.0)
+
+    def _mark(on):
+        return " ✅" if on else ""
+
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("موجودی ۱۰۰$", callback_data="sniper_setbal_100"),
-         InlineKeyboardButton("موجودی ۱۰۰۰$", callback_data="sniper_setbal_1000"),
-         InlineKeyboardButton("موجودی ۱۰۰۰۰$", callback_data="sniper_setbal_10000")],
-        [InlineKeyboardButton("＋۱۰۰$", callback_data="sniper_bal_plus"),
-         InlineKeyboardButton("－۱۰۰$", callback_data="sniper_bal_minus")],
+        [InlineKeyboardButton("🟢 اجرای دمو" + _mark(not real), callback_data="exec_set_demo"),
+         InlineKeyboardButton("🔴 اجرای واقعی" + _mark(real), callback_data="exec_set_real")],
+        [InlineKeyboardButton("ریسک هر ترید: ۱٪" + _mark(pct == 1.0), callback_data="exec_stake_1"),
+         InlineKeyboardButton("ریسک هر ترید: ۲٪" + _mark(pct == 2.0), callback_data="exec_stake_2"),
+         InlineKeyboardButton("ریسک هر ترید: ۵٪" + _mark(pct == 5.0), callback_data="exec_stake_5")],
         [InlineKeyboardButton("🎯 پنل استراتژی", callback_data="sniper_panel"),
          InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
     ])
@@ -353,9 +360,10 @@ def _trend_why(t: dict, n) -> str:
 
 
 def _sniper_feed_text(collected: dict, u: dict, opened_tid=None) -> str:
+    _pay_part = f" | حداقل Payout فیلتر: {collected.get('min_pay')}٪" if collected.get("min_pay") else ""
     lines = [f"📡 پایش زنده — ستاپ Sniper | {_fmt_ts(time.time())}",
              f"⚡ سطح: {_level_cfg(u)[2]} | ⏱ مدت اسکن قبلی: {collected.get('duration')}s | "
-             f"ارز بررسی‌شده: {collected.get('universe')} | هم‌جهت روند: {collected.get('aligned')}"]
+             f"ارز بررسی‌شده: {collected.get('universe')} | هم‌جهت روند: {collected.get('aligned')}{_pay_part}"]
     scans_by_asset = {sc.get("asset"): sc for sc in (collected.get("scans") or [])}
     checked = collected.get("checked") or []
     if checked:
@@ -397,7 +405,7 @@ def _sniper_feed_text(collected: dict, u: dict, opened_tid=None) -> str:
     else:
         lines.append("🔍 در این دور ارزی هم‌جهت با روندِ این سطح پیدا نشد (بدون ترید).")
     if opened_tid:
-        lines.append("✅ همین الان یک ترید آزمایشی باز شد (پیام سیگنال بالا را ببین).")
+        lines.append("✅ همین الان یک ترید روی حساب باز شد (پیام سیگنال بالا را ببین).")
     return "\n".join(lines)
 
 
@@ -420,7 +428,7 @@ def _ai_feed_text(rows: list, opened_asset=None) -> str:
 
 
 def _sniper_panel_text(chat_id: int, u: dict) -> str:
-    bal = storage.paper_balance(chat_id)
+    bal = (sniper_last.get(chat_id, {}) or {}).get("exec_balance")
     running = (chat_id in sniper_tasks and not sniper_tasks[chat_id].done()) or \
         (chat_id in ai_tasks and not ai_tasks[chat_id].done())
     st = ("🟢 در حال تحلیل" if running else ("🟡 فعال (در انتظار اجرا)" if u.get("sniper_enabled") else "🔴 متوقف"))
@@ -435,10 +443,12 @@ def _sniper_panel_text(chat_id: int, u: dict) -> str:
         "تایم‌فریم‌ها: M1 ورودی | M5 تأیید | M15 روند\n"
         "انقضا: ثابت ۶۰ ثانیه | مارتینگل: غیرفعال | Repaint: غیرفعال\n"
         f"حداقل Payout اسکن: {max(80, int(u.get('min_payout', 90) or 80))}٪\n"
-        f"💰 موجودی آزمایشی: {bal:.2f}$\n"
+        f"💳 حساب اجرا: {'🔴 واقعی' if (u.get('exec_account') or 'demo') == 'real' else '🟢 دمو'} | "
+        f"موجودی حساب: {f'{float(bal):.2f}$' if bal is not None else '-'} | "
+        f"ریسک هر ترید: {float(u.get('stake_pct', 1.0) or 1.0):g}٪\n"
         "📋 اتصال داده (فریم ثبت‌شده):\n" + _slots_text(u) + "\n"
         "━━━━━━━━━━━━━━━━\n"
-        "اجرا فقط Paper Trading است؛ معامله واقعی با این موتور ثبت نمی‌شود."
+        "اجرا روی حساب Pocket Option شما ثبت می‌شود (دمو/واقعی طبق انتخابتان در 💰 موجودی/سرمایه)."
     )
 
 
@@ -456,10 +466,14 @@ def _ai_timeout(u: dict) -> int:
     return 15 if _level_cfg(u)[0] == "fast" else 20
 
 
-def _sniper_risk(chat_id: int, u: dict | None = None) -> dict:
+def _sniper_risk(chat_id: int, u: dict | None = None, balance=None) -> dict:
     now = time.time()
     today = _tehran_date(now)
-    bal = storage.paper_balance(chat_id)
+    if balance is None:
+        balance = (sniper_last.get(chat_id, {}) or {}).get("exec_balance")
+    bal = float(balance or 0)
+    uu = u or storage.get_user(chat_id)
+    _pct = float(uu.get("stake_pct", 1.0) or 1.0)
     state = storage.sniper_state_today(chat_id, today, bal)
     trades = storage.paper_trades(chat_id, limit=120)
     open_t = storage.get_open_paper_trade(chat_id)
@@ -478,13 +492,14 @@ def _sniper_risk(chat_id: int, u: dict | None = None) -> dict:
                 last_loss_today = True
         elif t.get("result") in ("win", "draw"):
             break
-    out = {"ok": True, "reason": "", "balance": bal, "amount": round(bal * 0.01, 2),
+    out = {"ok": True, "reason": "", "balance": bal,
+           "amount": round(max(1.0, bal * _pct / 100.0), 2) if bal > 0 else 0.0,
            "today_count": len(today_trades), "today_pnl": round(today_pnl, 2),
            "open_trade": open_t, "consec_losses": consec, "day_start": day_start}
     if bal <= 0:
-        out.update(ok=False, reason="موجودی آزمایشی صفر یا منفی است")
+        out.update(ok=False, reason="موجودی حساب اجرا مشخص نیست یا صفر است (اتصال/فریم را چک کن)")
     elif open_t:
-        out.update(ok=False, reason="یک معامله آزمایشی باز وجود دارد")
+        out.update(ok=False, reason="یک معامله باز وجود دارد")
     elif len(today_trades) >= 10:
         out.update(ok=False, reason="سقف ۱۰ معامله در روز پر شده است")
     elif consec >= 3 and last_loss_today:
@@ -498,7 +513,7 @@ def _sniper_risk(chat_id: int, u: dict | None = None) -> dict:
         if last_entry and now - last_entry < 300:
             out.update(ok=False, reason="فاصله حداقل ۵ دقیقه بین معاملات رعایت نشده است")
     if out["ok"] and out["amount"] <= 0:
-        out.update(ok=False, reason="مبلغ معامله (۱٪ موجودی) معتبر نیست")
+        out.update(ok=False, reason="مبلغ معامله با درصد ریسک تنظیم‌شده معتبر نیست")
     return out
 
 
@@ -512,6 +527,15 @@ def _make_data_client(u: dict) -> PocketClient:
     return PocketClient(real["ssid"], u.get("uid", 0) or 0, False, assets=None,
                         dialect=real["dialect"], lang=real["lang"], auth_url=real["auth_url"],
                         region_url=real["region_url"])
+
+
+def _make_exec_client(u: dict) -> PocketClient:
+    """کلاینت اجرای ترید روی حساب انتخابی کاربر: دمو یا واقعی (exec_account)."""
+    demo = (u.get("exec_account") or "demo") != "real"
+    c = _creds_for(u, demo)
+    return PocketClient(c["ssid"], u.get("uid", 0) or 0, demo, assets=None,
+                        dialect=c["dialect"], lang=c["lang"], auth_url=c["auth_url"],
+                        region_url=c.get("region_url", ""))
 
 
 async def _htf_trends(client, asset, cache):
@@ -567,8 +591,8 @@ async def _sniper_collect(client, u, cache):
     _tmode, _mscore, _lvl = _level_cfg(u)
     catalog = await client.get_asset_catalog()
     items = sorted((c for c in catalog if c.get("active") and int(c.get("payout") or 0) >= min_pay),
-                   key=lambda x: x.get("payout", 0), reverse=True)[:12]
-    sem = asyncio.Semaphore(5)
+                   key=lambda x: x.get("payout", 0), reverse=True)[:20]
+    sem = asyncio.Semaphore(6)
 
     async def _one(item):
         async with sem:
@@ -583,8 +607,8 @@ async def _sniper_collect(client, u, cache):
                 entry["why15"] = _trend_why(t15, entry["n15"])
                 _dir, _ok, *_rest = sniper._trend_gate(t5.get("direction"), t15.get("direction"), _tmode)
                 entry["aligned"] = bool(_ok)
-                if not _ok:
-                    return entry, None
+                # همه ارزها اسکن عمیق M1 می‌شوند (نه فقط هم‌جهت‌ها) تا امتیاز هر ارز دیده شود؛
+                # گیت روند داخل موتور جلوی ورود نامعتبر را می‌گیرد.
                 scan = await _sniper_scan_m1(client, item, u, t5, t15)
                 return entry, scan
             except Exception:
@@ -661,7 +685,7 @@ def _sniper_signal_text(tr: dict, analysis: dict | None = None, result_block: st
         f"💵 Payout: {pay_txt}%",
         f"🕐 Entry: {_fmt_ts(tr.get('entry_time'))}",
         f"🏁 Expiry: {_fmt_ts(tr.get('expiry_time'))}",
-        f"💲 مبلغ آزمایشی: {float(tr.get('amount') or 0):.2f}$ | قیمت ورود: {tr.get('entry_price')}",
+        f"💲 مبلغ ترید: {float(tr.get('amount') or 0):.2f}$ | قیمت ورود: {tr.get('entry_price')}",
         "━━━━━━━━━━━━━━━━",
     ]
     for c in checks[:10]:
@@ -670,49 +694,79 @@ def _sniper_signal_text(tr: dict, analysis: dict | None = None, result_block: st
     if result_block:
         lines.append(result_block)
     else:
-        lines.append("🧪 PAPER TRADE — معامله آزمایشی (بدون پول واقعی)")
+        lines.append(f"💳 حساب اجرا: {tr.get('exec_label')}")
     return "\n".join(lines)
 
 
-async def _open_paper_trade(app, chat_id: int, u: dict, scan: dict):
+async def _account_balance(client, chat_id: int | None = None):
+    """موجودی حساب متصل به کلاینت را می‌گیرد (عدد) و در کش وضعیت ذخیره می‌کند."""
+    try:
+        raw = await client.get_balance(timeout=8)
+        m = re.search(r"[\d][\d,]*(\.\d+)?", str(raw or ""))
+        val = float(m.group(0).replace(",", "")) if m else None
+    except Exception:
+        val = None
+    if val is not None and chat_id:
+        sniper_last.setdefault(chat_id, {})["exec_balance"] = val
+    return val
+
+
+def _cancel_stale_open(chat_id: int):
+    """اگر از اجرای قبلی ردیف «باز» مانده بود (مثلاً قطع برق وسط سفارش)، آن را لغو می‌کند تا قفل نشود."""
+    try:
+        op = storage.get_open_paper_trade(chat_id)
+        if op:
+            storage.close_paper_trade(int(op["id"]), "cancelled", 0.0,
+                                      float(op.get("entry_price") or 0), time.time())
+            log.warning("ردیف بازِ قدیمی #%s لغو شد (نتیجه نامشخص)", op["id"])
+    except Exception:
+        pass
+
+
+async def _open_account_trade(app, chat_id: int, u: dict, scan: dict, client, ai_res=None):
+    """ترید را روی حساب Pocket Option کاربر (دمو/واقعی طبق exec_account) ثبت می‌کند.
+
+    پیام سیگنال در همان چت ارسال می‌شود؛ بعد از ثبت سفارش و مشخص‌شدن نتیجه،
+    نتیجه روی همان پیام ویرایش می‌شود. ردیف ترید در دیتابیس با نتیجه واقعی ذخیره می‌شود.
+    """
     res = scan["analysis"]
     info = _entry_info(scan)
-    if info["delay"] is not None and info["delay"] > 2:
+    if info["delay"] is not None and info["delay"] > 45:
         storage.add_sniper_rejection(chat_id, scan["asset"], res.get("setup"), res.get("direction"),
                                      res.get("score", 0), scan.get("payout", 0),
-                                     [f"Entry delay {info['delay']:.1f}s > 2s"] + list(res.get("rejections") or []))
-        log.info("sniper %s %s رد شد: تأخیر ورود %.1fs", chat_id, scan["asset"], info["delay"])
+                                     [f"Entry delay {info['delay']:.1f}s > 45s"] + list(res.get("rejections") or []))
+        log.info("trade %s %s رد شد: تأخیر ورود %.1fs", chat_id, scan["asset"], info["delay"])
         return None
-    risk = _sniper_risk(chat_id, u)
+    bal = await _account_balance(client, chat_id)
+    risk = _sniper_risk(chat_id, u, balance=bal)
     if not risk["ok"]:
         storage.add_sniper_rejection(chat_id, scan["asset"], res.get("setup"), res.get("direction"),
                                      res.get("score", 0), scan.get("payout", 0),
                                      [risk["reason"]] + list(res.get("rejections") or []))
-        log.info("sniper %s %s رد شد (ریسک): %s", chat_id, scan["asset"], risk["reason"])
+        log.info("trade %s %s رد شد (ریسک): %s", chat_id, scan["asset"], risk["reason"])
         return None
-    # 🤖 AI Gate — وقتی موتور اصلی Sniper است (یا تحلیل خودکار AI روشن است)،
-    # نظر AI قبل از ورود گرفته می‌شود: NO_TRADE یا جهت مخالف => معامله باز نمی‌شود.
-    ai_res = None
-    _gate_on = int(u.get("ai_gate", 1) or 0) and \
-        ((u.get("main_engine") or "sniper") == "sniper" or int(u.get("ai_auto_analyze", 0) or 0))
-    if _gate_on and aiclient.provider_order(u):
-        try:
-            _ctx0 = aiclient.context_from_analysis(scan["asset"], scan.get("payout"),
-                                                   scan.get("market_type"), res, info["entry_price"])
-            ai_res = await asyncio.wait_for(aiclient.analyze_signal(u, _ctx0), timeout=_ai_timeout(u))
-        except Exception:
-            log.exception("ai gate failed")
-            ai_res = None
-        if ai_res and ai_res.get("ok") and ai_res.get("verdict"):
-            _vdir = (ai_res["verdict"].get("verdict") or "").upper()
-            _sdir = (res.get("direction") or "").upper()
-            if _vdir == "NO_TRADE" or (_vdir in ("CALL", "PUT") and _vdir != _sdir):
-                storage.add_sniper_rejection(chat_id, scan["asset"], res.get("setup"), _sdir,
-                                             res.get("score", 0), scan.get("payout", 0),
-                                             [f"AI Gate: نظر AI برابر {_vdir} بود (مخالف اسنایپر {_sdir} یا NO_TRADE) — ورود آزمایشی لغو شد"]
-                                             + list(res.get("rejections") or []))
-                log.info("sniper %s %s با AI Gate رد شد: AI=%s Sniper=%s", chat_id, scan["asset"], _vdir, _sdir)
-                return None
+    # 🤖 AI Gate (فقط وقتی ai_res از قبل آماده نیست؛ در حالت AI خودِ AI تصمیم گرفته)
+    if ai_res is None:
+        _gate_on = int(u.get("ai_gate", 1) or 0) and \
+            ((u.get("main_engine") or "sniper") == "sniper" or int(u.get("ai_auto_analyze", 0) or 0))
+        if _gate_on and aiclient.provider_order(u):
+            try:
+                _ctx0 = aiclient.context_from_analysis(scan["asset"], scan.get("payout"),
+                                                       scan.get("market_type"), res, info["entry_price"])
+                ai_res = await asyncio.wait_for(aiclient.analyze_signal(u, _ctx0), timeout=_ai_timeout(u))
+            except Exception:
+                log.exception("ai gate failed")
+                ai_res = None
+            if ai_res and ai_res.get("ok") and ai_res.get("verdict"):
+                _vdir = (ai_res["verdict"].get("verdict") or "").upper()
+                _sdir = (res.get("direction") or "").upper()
+                if _vdir == "NO_TRADE" or (_vdir in ("CALL", "PUT") and _vdir != _sdir):
+                    storage.add_sniper_rejection(chat_id, scan["asset"], res.get("setup"), _sdir,
+                                                 res.get("score", 0), scan.get("payout", 0),
+                                                 [f"AI Gate: نظر AI برابر {_vdir} بود (مخالف اسنایپر {_sdir} یا NO_TRADE) — ورود لغو شد"]
+                                                 + list(res.get("rejections") or []))
+                    log.info("trade %s %s با AI Gate رد شد: AI=%s Sniper=%s", chat_id, scan["asset"], _vdir, _sdir)
+                    return None
     conf_key = info["conf_time"] if info["conf_time"] is not None else info["entry_ts"]
     signal_key = f"{scan['asset']}|{res.get('setup')}|{res.get('direction')}|{conf_key}"
     tid = storage.add_paper_trade(
@@ -721,13 +775,15 @@ async def _open_paper_trade(app, chat_id: int, u: dict, scan: dict):
         info["entry_ts"] + 60, scan.get("market_type", ""), signal_key,
         list(res.get("checks_passed") or []))
     if tid is None:
-        log.info("sniper %s %s معامله تکراری/باز رد شد", chat_id, scan["asset"])
+        log.info("trade %s %s معامله تکراری/باز رد شد", chat_id, scan["asset"])
         return None
     storage.sniper_touch_trade(chat_id, info["entry_ts"])
+    _real = (u.get("exec_account") or "demo") == "real"
     tr = {"id": tid, "asset": scan["asset"], "direction": res.get("direction"), "setup": res.get("setup"),
           "score": res.get("score", 0), "amount": risk["amount"], "payout": scan.get("payout", 0),
           "entry_price": info["entry_price"], "entry_time": info["entry_ts"],
           "expiry_time": info["entry_ts"] + 60, "market_type": scan.get("market_type", ""),
+          "exec_label": "🔴 واقعی" if _real else "🟢 دمو",
           "reasons": "\n".join(res.get("checks_passed") or [])}
     text = _sniper_signal_text(tr, res)
     if ai_res is not None:
@@ -737,66 +793,49 @@ async def _open_paper_trade(app, chat_id: int, u: dict, scan: dict):
     msg = await app.bot.send_message(chat_id, text, reply_markup=_signal_keyboard(False))
     storage.set_paper_message(tid, msg.message_id)
     sniper_last.setdefault(chat_id, {})["last_trade_id"] = tid
-    log.info("sniper paper trade #%s %s %s score=%s", tid, scan["asset"], res.get("direction"), res.get("score"))
-    return tid
-
-
-async def _close_due_paper_trades(client, chat_id: int, app):
-    tr = storage.get_open_paper_trade(chat_id)
-    if not tr:
-        return
+    log.info("trade #%s %s %s score=%s amount=%s exec=%s", tid, scan["asset"], res.get("direction"),
+             res.get("score", 0), risk["amount"], tr["exec_label"])
+    # ثبت سفارش واقعی روی حساب
+    try:
+        ores = await asyncio.wait_for(
+            client.place_order(scan["asset"], risk["amount"], res.get("direction"), 60), timeout=170)
+    except Exception:
+        log.exception("place_order failed/timeout")
+        ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
     now = time.time()
-    if now < float(tr.get("expiry_time") or 0):
-        return
-    exit_price = None
-    try:
-        cs = await client.get_candles(tr["asset"], 60, 20, min_count=2, wait_seconds=2)
-        closed = cs[:-1] if len(cs) > 1 else cs
-        et = int(float(tr.get("entry_time") or 0))
-        chosen = None
-        for c in closed:
-            if c.get("time") is not None and int(c["time"]) == et:
-                chosen = c
-                break
-        if chosen:
-            exit_price = float(chosen["close"])
-        elif closed:
-            exit_price = float(closed[-1]["close"])
-        elif cs:
-            exit_price = float(cs[-1]["close"])
-    except Exception:
-        log.exception("sniper close %s: خطا در دریافت کندل خروج", chat_id)
-    if exit_price is None:
-        return
-    entry = float(tr.get("entry_price") or 0)
-    amount = float(tr.get("amount") or 0)
-    payout = float(tr.get("payout") or 0)
-    if tr.get("direction") == "CALL":
-        result = "win" if exit_price > entry else ("loss" if exit_price < entry else "draw")
+    if ores.get("ok"):
+        profit = round(float(ores.get("profit") or 0), 8)
+        result = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
+        storage.close_paper_trade(tid, result, profit, 0.0, now)
+        _bal_after = (bal + profit) if bal is not None else None
+        _bal_line = f"\n💳 موجودی حساب: {_bal_after:.2f}$" if _bal_after is not None else ""
+        if result == "win":
+            block = f"✅ نتیجه: WIN\n💰 سود: +{profit:.2f}${_bal_line}"
+        elif result == "loss":
+            block = f"❌ نتیجه: LOSS\n💸 ضرر: {profit:.2f}${_bal_line}"
+        else:
+            block = f"➖ نتیجه: DRAW (مساوی — بدون سود/ضرر){_bal_line}"
+        if ores.get("order_id"):
+            block += f"\n🧾 سفارش Pocket Option: {ores['order_id']}"
     else:
-        result = "win" if exit_price < entry else ("loss" if exit_price > entry else "draw")
-    profit = round(amount * payout / 100.0, 8) if result == "win" else (-amount if result == "loss" else 0.0)
-    storage.close_paper_trade(int(tr["id"]), result, profit, exit_price, now)
-    bal = storage.paper_balance(chat_id)
-    if result == "win":
-        block = f"✅ نتیجه: WIN\n💰 سود آزمایشی: +{profit:.2f}$\n💳 موجودی آزمایشی: {bal:.2f}$"
-    elif result == "loss":
-        block = f"❌ نتیجه: LOSS\n💸 ضرر آزمایشی: {profit:.2f}$\n💳 موجودی آزمایشی: {bal:.2f}$"
-    else:
-        block = f"➖ نتیجه: DRAW (مساوی — بدون سود/ضرر)\n💳 موجودی آزمایشی: {bal:.2f}$"
-    text = _sniper_signal_text(tr, None, block)
-    kb = _signal_keyboard(True)
+        storage.close_paper_trade(tid, "cancelled", 0.0, 0.0, now)
+        block = f"❌ سفارش ثبت نشد:\n{str(ores.get('error') or 'خطای نامشخص')[:250]}"
+    final_text = _sniper_signal_text(tr, res, block)
     try:
-        await app.bot.edit_message_text(text, chat_id=chat_id, message_id=int(tr.get("message_id") or 0),
-                                        reply_markup=kb)
+        await app.bot.edit_message_text(final_text, chat_id=chat_id, message_id=msg.message_id,
+                                        reply_markup=_signal_keyboard(True))
     except Exception:
-        await app.bot.send_message(chat_id, text, reply_markup=kb)
-    log.info("sniper paper trade #%s بسته شد: %s profit=%s", tr["id"], result, profit)
+        try:
+            await app.bot.send_message(chat_id, final_text, reply_markup=_signal_keyboard(True))
+        except Exception:
+            pass
+    return tid
 
 
 async def sniper_loop(chat_id: int, app):
     u0 = storage.get_user(chat_id)
     client = _make_data_client(u0)
+    exec_client = None
     data_demo = bool(_creds_for(u0, True)["ssid"])
     if client.simulation:
         await app.bot.send_message(chat_id,
@@ -816,45 +855,84 @@ async def sniper_loop(chat_id: int, app):
         storage.update_user(chat_id, sniper_enabled=0)
         sniper_tasks.pop(chat_id, None)
         return
+    _exec_real = (u0.get("exec_account") or "demo") == "real"
+    if data_demo != _exec_real:
+        exec_client = client
+        _cancel_stale_open(chat_id)
+    else:
+        exec_client = _make_exec_client(u0)
+        if exec_client.simulation:
+            await app.bot.send_message(chat_id,
+                "🎯 Silent Sniper V1\n❌ فریم حساب اجرا ثبت نشده است؛ بدون حساب نمی‌توان ترید زد.\n"
+                "از «💳 حساب اجرا و موجودی» حساب دمو یا واقعی را انتخاب و SSID آن را ثبت کن.",
+                reply_markup=_sniper_keyboard(storage.get_user(chat_id)))
+            storage.update_user(chat_id, sniper_enabled=0)
+            sniper_tasks.pop(chat_id, None)
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return
+        _exec_ok = await exec_client.connect(timeout=25 if _exec_real else 15)
+        if _exec_real:
+            _maybe_save_region(chat_id, u0, exec_client)
+        if not _exec_ok:
+            await app.bot.send_message(chat_id,
+                "🎯 Silent Sniper V1\n❌ اتصال به حساب اجرا برقرار نشد (توکن SSID کهنه یا رد شده است).\n"
+                "فریم تازهٔ همان حساب را بفرست و دوباره شروع کن.",
+                reply_markup=_sniper_keyboard(storage.get_user(chat_id)))
+            storage.update_user(chat_id, sniper_enabled=0)
+            sniper_tasks.pop(chat_id, None)
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return
+        _cancel_stale_open(chat_id)
     trend_cache: dict = {}
     sniper_last[chat_id] = {"started": time.time(), "connected": True,
                             "region": client.connected_region or "-", "data_demo": data_demo}
     await app.bot.send_message(chat_id,
-        "🎯 Silent Sniper V1 شروع شد — تحلیل Paper Trading فعال است.\\n"
-        f"منبع داده: {'دمو' if data_demo else 'واقعی'} | سرور: {client.connected_region or '-'}",
+        "🎯 Silent Sniper V1 شروع شد — تریدها روی حساب Pocket Option شما ثبت می‌شوند.\\n"
+        f"حساب اجرا: {'🔴 واقعی' if _exec_real else '🟢 دمو'} | منبع داده: {'دمو' if data_demo else 'واقعی'} | سرور: {client.connected_region or '-'}",
         reply_markup=_sniper_keyboard(storage.get_user(chat_id)))
     sniper_last[chat_id]["feed_msg"] = None
     sniper_last[chat_id]["feed_text"] = None
     stopped_msg_sent = False
     try:
         while storage.get_user(chat_id).get("sniper_enabled"):
-            u = storage.get_user(chat_id)
-            await _close_due_paper_trades(client, chat_id, app)
-            if storage.get_open_paper_trade(chat_id):
-                sniper_last[chat_id]["status"] = "open_trade"
+            try:
+                u = storage.get_user(chat_id)
+                if storage.get_open_paper_trade(chat_id):
+                    sniper_last[chat_id]["status"] = "open_trade"
+                    await asyncio.sleep(3)
+                    continue
+                collected = await _sniper_collect(client, u, trend_cache)
+                sniper_last[chat_id].update({"time": time.time(), "universe": collected["universe"],
+                                             "aligned": collected["aligned"], "min_pay": collected["min_pay"],
+                                             "duration": collected.get("duration"),
+                                             "level": collected.get("level"),
+                                             "status": "scanning"})
+                candidates = []
+                for scan in collected["scans"]:
+                    res = scan["analysis"]
+                    if res.get("eligible"):
+                        candidates.append(scan)
+                    else:
+                        _record_rejection(chat_id, scan)
+                _opened_tid = None
+                if candidates:
+                    best = max(candidates, key=lambda s: (s["analysis"].get("score") or 0,
+                                                          s.get("payout") or 0))
+                    _opened_tid = await _open_account_trade(app, chat_id, u, best, exec_client)
+                if int(u.get("live_feed", 1) or 0):
+                    await _feed_send(app, chat_id, "sniper", _sniper_feed_text(collected, u, _opened_tid))
                 await asyncio.sleep(3)
-                continue
-            collected = await _sniper_collect(client, u, trend_cache)
-            sniper_last[chat_id].update({"time": time.time(), "universe": collected["universe"],
-                                         "aligned": collected["aligned"], "min_pay": collected["min_pay"],
-                                         "duration": collected.get("duration"),
-                                         "level": collected.get("level"),
-                                         "status": "scanning"})
-            candidates = []
-            for scan in collected["scans"]:
-                res = scan["analysis"]
-                if res.get("eligible"):
-                    candidates.append(scan)
-                else:
-                    _record_rejection(chat_id, scan)
-            _opened_tid = None
-            if candidates:
-                best = max(candidates, key=lambda s: (s["analysis"].get("score") or 0,
-                                                      s.get("payout") or 0))
-                _opened_tid = await _open_paper_trade(app, chat_id, u, best)
-            if int(u.get("live_feed", 1) or 0):
-                await _feed_send(app, chat_id, "sniper", _sniper_feed_text(collected, u, _opened_tid))
-            await asyncio.sleep(3)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("loop cycle error (ادامه می‌دهیم)")
+                await asyncio.sleep(3)
     except asyncio.CancelledError:
         pass
     finally:
@@ -863,6 +941,11 @@ async def sniper_loop(chat_id: int, app):
             await client.disconnect()
         except Exception:
             pass
+        if exec_client is not None and exec_client is not client:
+            try:
+                await exec_client.disconnect()
+            except Exception:
+                pass
         if chat_id not in _sniper_quiet_stop and not stopped_msg_sent:
             stopped_msg_sent = True
             try:
@@ -941,9 +1024,10 @@ async def _ai_eval_asset(client, u, item):
 
 
 async def ai_trade_loop(chat_id: int, app):
-    """حالت ترید با هوش مصنوعی: AI بازار را تحلیل می‌کند، سیگنال می‌فرستد و ترید Paper باز می‌کند."""
+    """حالت ترید با هوش مصنوعی: AI بازار را تحلیل می‌کند، سیگنال می‌فرستد و روی حساب کاربر ترید می‌زند."""
     u0 = storage.get_user(chat_id)
     client = _make_data_client(u0)
+    exec_client = None
     data_demo = bool(_creds_for(u0, True)["ssid"])
     if client.simulation:
         await app.bot.send_message(chat_id,
@@ -960,9 +1044,45 @@ async def ai_trade_loop(chat_id: int, app):
             reply_markup=_ai_keyboard(storage.get_user(chat_id)))
         ai_tasks.pop(chat_id, None)
         return
+    _exec_real = (u0.get("exec_account") or "demo") == "real"
+    if data_demo != _exec_real:
+        exec_client = client
+        _cancel_stale_open(chat_id)
+    else:
+        exec_client = _make_exec_client(u0)
+        if exec_client.simulation:
+            await app.bot.send_message(chat_id,
+                "🤖 حالت ترید با هوش مصنوعی\n❌ فریم حساب اجرا ثبت نشده است؛ بدون حساب نمی‌توان ترید زد.\n"
+                "از «💳 حساب اجرا و موجودی» حساب دمو یا واقعی را انتخاب و SSID آن را ثبت کن.",
+                reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+            storage.update_user(chat_id, ai_enabled=0)
+            ai_tasks.pop(chat_id, None)
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return
+        _exec_ok = await exec_client.connect(timeout=25 if _exec_real else 15)
+        if _exec_real:
+            _maybe_save_region(chat_id, u0, exec_client)
+        if not _exec_ok:
+            await app.bot.send_message(chat_id,
+                "🤖 حالت ترید با هوش مصنوعی\n❌ اتصال به حساب اجرا برقرار نشد (توکن SSID کهنه یا رد شده است).\n"
+                "فریم تازهٔ همان حساب را بفرست و دوباره شروع کن.",
+                reply_markup=_ai_keyboard(storage.get_user(chat_id)))
+            storage.update_user(chat_id, ai_enabled=0)
+            ai_tasks.pop(chat_id, None)
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return
+        _cancel_stale_open(chat_id)
+
     await app.bot.send_message(chat_id,
-        "🤖 ترید با هوش مصنوعی شروع شد (Paper آزمایشی)\n"
-        f"منبع داده: {'دمو' if data_demo else 'واقعی'} | سرور: {client.connected_region or '-'}\n"
+
+        "🤖 ترید با هوش مصنوعی شروع شد — تریدها روی حساب Pocket Option شما ثبت می‌شوند.\n"
+        f"حساب اجرا: {'🔴 واقعی' if _exec_real else '🟢 دمو'} | منبع داده: {'دمو' if data_demo else 'واقعی'} | سرور: {client.connected_region or '-'}\n"
         "زمان ورود و انقضای ۶۰ ثانیه‌ای هر ترید خودکار مشخص می‌شود.",
         reply_markup=_ai_keyboard(storage.get_user(chat_id)))
     ai_last.setdefault(chat_id, {})["feed_msg"] = None
@@ -970,116 +1090,156 @@ async def ai_trade_loop(chat_id: int, app):
     evaluated: dict = {}
     try:
         while True:
-            u = storage.get_user(chat_id)
-            await _close_due_paper_trades(client, chat_id, app)
-            if storage.get_open_paper_trade(chat_id):
-                ai_last.setdefault(chat_id, {})["ai_status"] = "open_trade"
+            try:
+                u = storage.get_user(chat_id)
+                if storage.get_open_paper_trade(chat_id):
+                    ai_last.setdefault(chat_id, {})["ai_status"] = "open_trade"
+                    await asyncio.sleep(3)
+                    continue
+                _quota_until = float((ai_last.get(chat_id, {}) or {}).get("quota_until") or 0)
+                if _quota_until > time.time():
+                    ai_last.setdefault(chat_id, {})["ai_status"] = "quota_wait"
+                    await asyncio.sleep(20)
+                    continue
+                _bal = await _account_balance(exec_client, chat_id)
+                risk = _sniper_risk(chat_id, u, balance=_bal)
+                if not risk["ok"]:
+                    ai_last.setdefault(chat_id, {})["ai_status"] = f"risk_stop: {risk['reason']}"
+                    await asyncio.sleep(15)
+                    continue
+                min_pay = max(80, int(u.get("min_payout", 90) or 80))
+                min_conf = int(u.get("ai_min_conf", 70) or 70)
+                catalog = await client.get_asset_catalog()
+                items = sorted((c for c in catalog if c.get("active") and int(c.get("payout") or 0) >= min_pay),
+                               key=lambda x: x.get("payout", 0), reverse=True)[:8]
+                if not items:
+                    ai_last.setdefault(chat_id, {})["ai_status"] = "no_assets"
+                    await asyncio.sleep(15)
+                    continue
+                sem = asyncio.Semaphore(3)
+
+                async def _eval(item):
+                    async with sem:
+                        try:
+                            r = await _ai_eval_asset(client, u, item)
+                        except Exception:
+                            log.exception("ai eval %s", item.get("asset"))
+                            return None
+                        if r and evaluated.get(r["asset"]) == r.get("conf_time"):
+                            return None  # همان کندل بسته قبلاً تحلیل شده؛ تماس تکراری با AI نه
+                        if r:
+                            evaluated[r["asset"]] = r.get("conf_time")
+                        return r
+
+                results = await asyncio.gather(*[_eval(it) for it in items])
+                cands = []
+                rows = []
+                best_note = None
+                for r in results:
+                    if not r:
+                        continue
+                    if r.get("skipped"):
+                        rows.append({"asset": r["asset"], "verdict": "بدون تماس با AI",
+                                     "conf": r.get("local_score") or 0, "conf_label": "امتیاز محلی",
+                                     "provider": "پیش‌فیلتر اسنایپر", "error": ""})
+                        continue
+                    res, ctx = r["res"], r["ctx"]
+                    v = (res.get("verdict") or {}) if res.get("ok") else {}
+                    vdir = (v.get("verdict") or "").upper()
+                    conf = int(v.get("confidence") or 0) if vdir in ("CALL", "PUT") else 0
+                    note = {"asset": r["asset"], "verdict": vdir or "UNKNOWN", "conf": conf,
+                            "provider": res.get("provider"), "time": time.time()}
+                    rows.append({"asset": r["asset"], "verdict": vdir or "UNKNOWN", "conf": conf,
+                                 "provider": res.get("provider"),
+                                 "error": "" if res.get("ok") else str(res.get("error") or "")[:140]})
+                    if not res.get("ok") and res.get("error"):
+                        ai_last[chat_id]["last_error"] = str(res["error"])[:300]
+                    if best_note is None or conf > best_note["conf"]:
+                        best_note = note
+                    if vdir in ("CALL", "PUT") and conf >= min_conf:
+                        cands.append((conf, r))
+                if any("429" in str((r.get("res") or {}).get("error") or "") for r in results if r):
+                    ai_last.setdefault(chat_id, {})["quota_until"] = time.time() + 180
+                ai_last.setdefault(chat_id, {})["ai_scan"] = {
+                    "time": time.time(), "universe": len(items), "best": best_note,
+                    "candidates": len(cands), "min_conf": min_conf}
+                ai_last[chat_id]["ai_status"] = "scanning"
+                _opened_asset = None
+                if cands:
+                    cands.sort(key=lambda x: x[0], reverse=True)
+                    conf, r = cands[0]
+                    res, ctx = r["res"], r["ctx"]
+                    v = res["verdict"]
+                    vdir = (v.get("verdict") or "").upper()
+                    forming = r["forming"] or {}
+                    et = forming.get("time")
+                    now = time.time()
+                    entry_ts = int(et) if (et is not None and abs(int(et) - now) <= 7200) else int(now // 60 * 60)
+                    entry_price = float(forming.get("open") or 0)
+                    reasons = [f"AI verdict: {vdir} (confidence {conf})", str(v.get("summary_fa") or "")]
+                    reasons += [str(x) for x in (v.get("reasons_fa") or [])]
+                    signal_key = f"{r['asset']}|ai|{vdir}|{r.get('conf_time')}"
+                    tid = storage.add_paper_trade(
+                        chat_id, r["asset"], vdir, "ai", conf, risk["amount"], r["payout"],
+                        entry_price, entry_ts, entry_ts + 60, ctx.get("market_type", ""),
+                        signal_key, [x for x in reasons if x])
+                    if tid:
+                        storage.sniper_touch_trade(chat_id, entry_ts)
+                        tr = {"id": tid, "asset": r["asset"], "direction": vdir, "setup": "ai",
+                              "score": conf, "amount": risk["amount"], "payout": r["payout"],
+                              "entry_price": entry_price, "entry_time": entry_ts,
+                              "expiry_time": entry_ts + 60, "market_type": ctx.get("market_type", ""),
+                              "exec_label": "🔴 واقعی" if (u.get("exec_account") or "demo") == "real" else "🟢 دمو",
+                              "reasons": "\n".join([x for x in reasons if x])}
+                        text = _sniper_signal_text(tr, None)
+                        text += "\n━━━━━━━━━━━━━━━━\n" + _ai_verdict_text(res, ctx)
+                        msg = await app.bot.send_message(chat_id, text, reply_markup=_signal_keyboard(False))
+                        storage.set_paper_message(tid, msg.message_id)
+                        ai_last[chat_id]["last_verdict"] = res
+                        ai_last[chat_id]["ai_status"] = "trade_opened"
+                        log.info("ai trade #%s %s %s conf=%s", tid, r["asset"], vdir, conf)
+                        _opened_asset = r["asset"]
+                        try:
+                            _bal0 = (sniper_last.get(chat_id, {}) or {}).get("exec_balance")
+                            _ores = await asyncio.wait_for(
+                                exec_client.place_order(r["asset"], risk["amount"], vdir, 60), timeout=170)
+                        except Exception:
+                            log.exception("ai place_order failed/timeout")
+                            _ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
+                        _now = time.time()
+                        if _ores.get("ok"):
+                            _profit = round(float(_ores.get("profit") or 0), 8)
+                            _result = "win" if _profit > 0 else ("loss" if _profit < 0 else "draw")
+                            storage.close_paper_trade(tid, _result, _profit, 0.0, _now)
+                            _bal_line = f"\n💳 موجودی حساب: {_bal0 + _profit:.2f}$" if _bal0 is not None else ""
+                            if _result == "win":
+                                _block = f"✅ نتیجه: WIN\n💰 سود: +{_profit:.2f}${_bal_line}"
+                            elif _result == "loss":
+                                _block = f"❌ نتیجه: LOSS\n💸 ضرر: {_profit:.2f}${_bal_line}"
+                            else:
+                                _block = f"➖ نتیجه: DRAW (مساوی — بدون سود/ضرر){_bal_line}"
+                            if _ores.get("order_id"):
+                                _block += f"\n🧾 سفارش Pocket Option: {_ores['order_id']}"
+                        else:
+                            storage.close_paper_trade(tid, "cancelled", 0.0, 0.0, _now)
+                            _block = f"❌ سفارش ثبت نشد:\n{str(_ores.get('error') or 'خطای نامشخص')[:250]}"
+                        _final = text + "\n━━━━━━━━━━━━━━━━\n" + _block
+                        try:
+                            await app.bot.edit_message_text(_final, chat_id=chat_id, message_id=msg.message_id,
+                                                            reply_markup=_signal_keyboard(True))
+                        except Exception:
+                            try:
+                                await app.bot.send_message(chat_id, _final, reply_markup=_signal_keyboard(True))
+                            except Exception:
+                                pass
+                if int(u.get("live_feed", 1) or 0):
+                    await _feed_send(app, chat_id, "ai", _ai_feed_text(rows, _opened_asset))
+                await asyncio.sleep(12)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("loop cycle error (ادامه می‌دهیم)")
                 await asyncio.sleep(3)
-                continue
-            _quota_until = float((ai_last.get(chat_id, {}) or {}).get("quota_until") or 0)
-            if _quota_until > time.time():
-                ai_last.setdefault(chat_id, {})["ai_status"] = "quota_wait"
-                await asyncio.sleep(20)
-                continue
-            risk = _sniper_risk(chat_id, u)
-            if not risk["ok"]:
-                ai_last.setdefault(chat_id, {})["ai_status"] = f"risk_stop: {risk['reason']}"
-                await asyncio.sleep(15)
-                continue
-            min_pay = max(80, int(u.get("min_payout", 90) or 80))
-            min_conf = int(u.get("ai_min_conf", 70) or 70)
-            catalog = await client.get_asset_catalog()
-            items = sorted((c for c in catalog if c.get("active") and int(c.get("payout") or 0) >= min_pay),
-                           key=lambda x: x.get("payout", 0), reverse=True)[:6]
-            if not items:
-                ai_last.setdefault(chat_id, {})["ai_status"] = "no_assets"
-                await asyncio.sleep(15)
-                continue
-            sem = asyncio.Semaphore(3)
-
-            async def _eval(item):
-                async with sem:
-                    try:
-                        r = await _ai_eval_asset(client, u, item)
-                    except Exception:
-                        log.exception("ai eval %s", item.get("asset"))
-                        return None
-                    if r and evaluated.get(r["asset"]) == r.get("conf_time"):
-                        return None  # همان کندل بسته قبلاً تحلیل شده؛ تماس تکراری با AI نه
-                    if r:
-                        evaluated[r["asset"]] = r.get("conf_time")
-                    return r
-
-            results = await asyncio.gather(*[_eval(it) for it in items])
-            cands = []
-            rows = []
-            best_note = None
-            for r in results:
-                if not r:
-                    continue
-                if r.get("skipped"):
-                    rows.append({"asset": r["asset"], "verdict": "بدون تماس با AI",
-                                 "conf": r.get("local_score") or 0, "conf_label": "امتیاز محلی",
-                                 "provider": "پیش‌فیلتر اسنایپر", "error": ""})
-                    continue
-                res, ctx = r["res"], r["ctx"]
-                v = (res.get("verdict") or {}) if res.get("ok") else {}
-                vdir = (v.get("verdict") or "").upper()
-                conf = int(v.get("confidence") or 0) if vdir in ("CALL", "PUT") else 0
-                note = {"asset": r["asset"], "verdict": vdir or "UNKNOWN", "conf": conf,
-                        "provider": res.get("provider"), "time": time.time()}
-                rows.append({"asset": r["asset"], "verdict": vdir or "UNKNOWN", "conf": conf,
-                             "provider": res.get("provider"),
-                             "error": "" if res.get("ok") else str(res.get("error") or "")[:140]})
-                if not res.get("ok") and res.get("error"):
-                    ai_last[chat_id]["last_error"] = str(res["error"])[:300]
-                if best_note is None or conf > best_note["conf"]:
-                    best_note = note
-                if vdir in ("CALL", "PUT") and conf >= min_conf:
-                    cands.append((conf, r))
-            if any("429" in str((r.get("res") or {}).get("error") or "") for r in results if r):
-                ai_last.setdefault(chat_id, {})["quota_until"] = time.time() + 180
-            ai_last.setdefault(chat_id, {})["ai_scan"] = {
-                "time": time.time(), "universe": len(items), "best": best_note,
-                "candidates": len(cands), "min_conf": min_conf}
-            ai_last[chat_id]["ai_status"] = "scanning"
-            _opened_asset = None
-            if cands:
-                cands.sort(key=lambda x: x[0], reverse=True)
-                conf, r = cands[0]
-                res, ctx = r["res"], r["ctx"]
-                v = res["verdict"]
-                vdir = (v.get("verdict") or "").upper()
-                forming = r["forming"] or {}
-                et = forming.get("time")
-                now = time.time()
-                entry_ts = int(et) if (et is not None and abs(int(et) - now) <= 7200) else int(now // 60 * 60)
-                entry_price = float(forming.get("open") or 0)
-                reasons = [f"AI verdict: {vdir} (confidence {conf})", str(v.get("summary_fa") or "")]
-                reasons += [str(x) for x in (v.get("reasons_fa") or [])]
-                signal_key = f"{r['asset']}|ai|{vdir}|{r.get('conf_time')}"
-                tid = storage.add_paper_trade(
-                    chat_id, r["asset"], vdir, "ai", conf, risk["amount"], r["payout"],
-                    entry_price, entry_ts, entry_ts + 60, ctx.get("market_type", ""),
-                    signal_key, [x for x in reasons if x])
-                if tid:
-                    storage.sniper_touch_trade(chat_id, entry_ts)
-                    tr = {"id": tid, "asset": r["asset"], "direction": vdir, "setup": "ai",
-                          "score": conf, "amount": risk["amount"], "payout": r["payout"],
-                          "entry_price": entry_price, "entry_time": entry_ts,
-                          "expiry_time": entry_ts + 60, "market_type": ctx.get("market_type", ""),
-                          "reasons": "\n".join([x for x in reasons if x])}
-                    text = _sniper_signal_text(tr, None)
-                    text += "\n━━━━━━━━━━━━━━━━\n" + _ai_verdict_text(res, ctx)
-                    msg = await app.bot.send_message(chat_id, text, reply_markup=_signal_keyboard(False))
-                    storage.set_paper_message(tid, msg.message_id)
-                    ai_last[chat_id]["last_verdict"] = res
-                    ai_last[chat_id]["ai_status"] = "trade_opened"
-                    log.info("ai paper trade #%s %s %s conf=%s", tid, r["asset"], vdir, conf)
-                    _opened_asset = r["asset"]
-            if int(u.get("live_feed", 1) or 0):
-                await _feed_send(app, chat_id, "ai", _ai_feed_text(rows, _opened_asset))
-            await asyncio.sleep(12)
     except asyncio.CancelledError:
         pass
     finally:
@@ -1088,6 +1248,11 @@ async def ai_trade_loop(chat_id: int, app):
             await client.disconnect()
         except Exception:
             pass
+        if exec_client is not None and exec_client is not client:
+            try:
+                await exec_client.disconnect()
+            except Exception:
+                pass
 
 
 def _format_report(rep: dict, title: str, note: str | None = None) -> str:
@@ -1124,10 +1289,11 @@ def _paper_stats_text(chat_id: int) -> str:
     trades = [t for t in storage.paper_trades(chat_id, limit=500)
               if t.get("result") in ("win", "loss", "draw")]
     if not trades:
-        return ("📈 آمار معاملات آزمایشی Silent Sniper\n\nهنوز معامله آزمایشی بسته‌شده‌ای ثبت نشده است.\n"
+        return ("📈 آمار معاملات Silent Sniper\n\nهنوز معامله بسته‌شده‌ای ثبت نشده است.\n"
                 "تحلیل خودکار را از پنل استراتژی شروع کن.")
-    rep = sniper.performance_report(trades, float(u.get("paper_initial_balance", 1000.0) or 1000.0))
-    return _format_report(rep, "📈 آمار معاملات آزمایشی Silent Sniper")
+    _bal0 = (sniper_last.get(chat_id, {}) or {}).get("exec_balance")
+    rep = sniper.performance_report(trades, float(_bal0 or u.get("paper_initial_balance", 1000.0) or 1000.0))
+    return _format_report(rep, "📈 آمار معاملات Silent Sniper")
 
 
 async def _run_backtest_job(chat_id: int, msg_id: int, app):
@@ -1220,7 +1386,7 @@ def _ai_status_text(u: dict, chat_id: int) -> str:
         line("google", "🔵 Google AI Studio (Gemini)"),
         line("openrouter", "🟠 OpenRouter"),
         f"سرویس فعال: {pref_fa}",
-        f"تحلیل خودکار AI روی سیگنال‌های آزمایشی: {'✅ روشن' if int(u.get('ai_auto_analyze', 0) or 0) else '❌ خاموش'}",
+        f"تحلیل خودکار AI روی سیگنال‌های اسنایپر: {'✅ روشن' if int(u.get('ai_auto_analyze', 0) or 0) else '❌ خاموش'}",
         f"🧠 AI Gate (نظر AI در تصمیم ورود): {'✅ روشن — NO_TRADE یا خلاف جهت یعنی بدون ترید' if int(u.get('ai_gate', 1) or 0) else '❌ خاموش'}",
         f"🎯 حداقل اعتماد AI برای باز کردن ترید (حالت AI): {int(u.get('ai_min_conf', 70) or 70)}٪",
         f"🔍 پیش‌فیلتر محلی قبل از تماس با AI: {'✅ روشن (فقط امتیاز محلی ≥۶۰ به AI می‌رسد)' if int(u.get('ai_prefilter', 1) or 0) else '❌ خاموش (همه ارزها مستقیم به AI)'}",
@@ -1360,7 +1526,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 ai_tasks[chat_id].cancel()
             await safe_edit(q, "⏸ ترید خودکار متوقف شد.", reply_markup=main_menu(storage.get_user(chat_id)))
         elif (u.get("main_engine") or "sniper") == "sniper":
-            # انتخاب روش ترید: با ستاپ یا با هوش مصنوعی (هر دو فقط Paper)
+            # انتخاب روش ترید: با ستاپ یا با هوش مصنوعی (هر دو روی حساب اجرا)
             _mode_kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton("🎯 ترید با ستاپ‌های Silent Sniper", callback_data="mode_setup")],
                 [InlineKeyboardButton("🤖 ترید با هوش مصنوعی", callback_data="mode_ai")],
@@ -1532,7 +1698,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ])
         await safe_edit(q,
             f"⚙️ مبلغ: {u['amount']}$ | مدت: {u['duration']}s | حد ضرر روزانه: {u['daily_loss_limit']}$\n"
-            f"موتور اصلی شروع ترید: {'🎯 Silent Sniper + AI (Paper آزمایشی، با AI Gate)' if (u.get('main_engine') or 'sniper') == 'sniper' else 'موتور کلاسیک (همان مسیر قبلی دمو/واقعی)'}\n"
+            f"موتور اصلی شروع ترید: {'🎯 Silent Sniper + AI (اجرای روی حساب Pocket Option، با AI Gate)' if (u.get('main_engine') or 'sniper') == 'sniper' else 'موتور کلاسیک (همان مسیر قبلی دمو/واقعی)'}\n"
             f"حد نصاب اطمینان: {u['min_confidence']}٪\n"
             f"حداقل payout برای اسکن/ترید: {('≥' + str(pay_now) + '٪') if pay_now else 'همه ارزها'}",
             reply_markup=kb)
@@ -1542,7 +1708,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         storage.update_user(chat_id, main_engine=_new)
         await safe_edit(q,
             "✅ موتور اصلی دکمه «شروع ترید خودکار» به‌روز شد: " +
-            ("🎯 Silent Sniper + 🤖 AI\nهمه تریدهای خودکار از تحلیل اسنایپر می‌آیند و نظر AI هم در تصمیم ورود لحاظ می‌شود (Paper آزمایشی)."
+            ("🎯 Silent Sniper + 🤖 AI\nهمه تریدهای خودکار از تحلیل اسنایپر می‌آیند و نظر AI هم در تصمیم ورود لحاظ می‌شود (روی حساب انتخابی شما در Pocket Option ثبت می‌شود)."
              if _new == "sniper" else
              "موتور کلاسیک\nدکمه شروع ترید همان مسیر قبلی (دمو پیش‌فرض؛ واقعی فقط با CONFIRM_REAL) را اجرا می‌کند.") +
             "\nاگر ترید خودکاری در حال اجراست، برای اعمال از دکمه اصلی متوقف و دوباره شروع کن.",
@@ -1564,7 +1730,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         storage.update_user(chat_id, duration=int(d.split("_")[1]))
         await safe_edit(q, "✅ مدت به‌روز شد.", reply_markup=main_menu(storage.get_user(chat_id)))
 
-    elif d.startswith("sniper_"):
+    elif d.startswith("sniper_") or d.startswith("exec_"):
         if d == "sniper_panel":
             await safe_edit(q, _sniper_panel_text(chat_id, u), reply_markup=_sniper_keyboard(u))
 
@@ -1572,7 +1738,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if chat_id in sniper_tasks and not sniper_tasks[chat_id].done():
                 await safe_edit(q, _sniper_panel_text(chat_id, u) + "\n✅ تحلیل قبلاً در حال اجراست.",
                                 reply_markup=_sniper_keyboard(u))
-            elif not (_creds_for(u, True)["ssid"] or _creds_for(u, False)["ssid"]):
+            elif not (_creds_for(u, (u.get("exec_account") or "demo") != "real")["ssid"]):
                 await safe_edit(q,
                     "🎯 Silent Sniper V1\n❌ هیچ فریم auth ثبت نشده است.\n"
                     "از دکمه «اضافه کردن اکانت» فریم دمو یا واقعی را بفرست، بعد شروع کن.",
@@ -1606,13 +1772,13 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                           float(op.get("entry_price") or 0), time.time())
                 try:
                     await ctx.application.bot.edit_message_text(
-                        _sniper_signal_text(op, None, "⛔ توقف اضطراری — معامله آزمایشی لغو شد."),
+                        _sniper_signal_text(op, None, "⛔ توقف اضطراری — ردیف معامله باز بسته شد. (سفارش در جریان روی حساب را در Pocket Option چک کن.)"),
                         chat_id=chat_id, message_id=int(op.get("message_id") or 0),
                         reply_markup=_signal_keyboard(True))
                 except Exception:
                     pass
             await safe_edit(q, _sniper_panel_text(chat_id, storage.get_user(chat_id)) +
-                            "\n🚨 توقف اضطراری Silent Sniper انجام شد. معامله باز آزمایشی (اگر بود) لغو شد.",
+                            "\n🚨 توقف اضطراری Silent Sniper انجام شد. ردیف معامله باز (اگر بود) بسته شد؛ سفارش احتمالی در جریان را در Pocket Option بررسی کن.",
                             reply_markup=_sniper_keyboard(storage.get_user(chat_id)))
 
         elif d == "sniper_settings":
@@ -1669,7 +1835,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                      f"آخرین اسکن: {_fmt_ts(last.get('time')) if last.get('time') else '-'}",
                      f"دارایی بررسی‌شده: {last.get('universe', '-')} | هم‌جهت با روند: {last.get('aligned', '-')}",
                      f"معاملات امروز: {risk['today_count']}/10 | سود/ضرر امروز: {risk['today_pnl']:+.2f}$",
-                     f"موجودی آزمایشی: {risk['balance']:.2f}$",
+                     f"موجودی حساب اجرا: {risk['balance']:.2f}$",
                      f"معامله باز: {('بله — ' + str(risk['open_trade'].get('asset'))) if risk['open_trade'] else 'خیر'}",
                      f"وضعیت ریسک: {risk['reason'] or '✅ آماده بررسی سیگنال'}",
                      "📰 اخبار اقتصادی: UNKNOWN — منبع تقویم اقتصادی متصل نیست؛ فیلتر خبری اعمال نمی‌شود و داده‌ای جعل نمی‌شود.",
@@ -1723,36 +1889,41 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await client.disconnect()
 
         elif d == "sniper_balance":
-            risk = _sniper_risk(chat_id, u)
-            await safe_edit(q,
-                "💰 موجودی آزمایشی Silent Sniper\n━━━━━━━━━━━━━━━━\n"
-                f"موجودی اولیه: {float(u.get('paper_initial_balance', 1000.0) or 0):.2f}$\n"
-                f"موجودی فعلی: {risk['balance']:.2f}$\n"
-                f"سود/ضرر امروز: {risk['today_pnl']:+.2f}$ | معاملات امروز: {risk['today_count']}/10\n"
-                f"مبلغ معامله بعدی (۱٪ موجودی): {risk['amount']:.2f}$\n"
-                f"وضعیت: {risk['reason'] or '✅ آماده'}",
-                reply_markup=_sniper_capital_keyboard())
+            dup = bool(_creds_for(u, True)["ssid"])
+            dreal = bool(_creds_for(u, False)["ssid"])
+            _bal = (sniper_last.get(chat_id, {}) or {}).get("exec_balance")
+            _acc = "real" if (u.get("exec_account") or "demo") == "real" else "demo"
+            text = (
+                "💳 حساب اجرا و موجودی\n━━━━━━━━━━━━━━━━\n"
+                f"حساب انتخابی اجرا: {'🔴 واقعی' if _acc == 'real' else '🟢 دمو'}\n"
+                f"موجودی حساب اجرا: {f'{float(_bal):.2f}$' if _bal is not None else '- (حین تحلیل خودکار به‌روز می‌شود)'}\n"
+                f"فریم دمو: {'ثبت شده ✅' if dup else 'ثبت نشده ❌'} | فریم واقعی: {'ثبت شده ✅' if dreal else 'ثبت نشده ❌'}\n"
+                f"ریسک هر ترید: {float(u.get('stake_pct', 1.0) or 1.0):g}٪ از موجودی حساب (حداقل ۱$)\n"
+                "سقف‌ها: ۱۰ ترید در روز | توقف: ۳ باخت متوالی، ضرر روزانه ۳٪، سود روزانه ۵٪\n\n"
+                "حساب دمو یا واقعی را انتخاب کن؛ همهٔ تریدها روی همان حساب در Pocket Option ثبت می‌شوند. "
+                "برای اجرای واقعی، SSID حساب واقعی باید ثبت شده باشد."
+            )
+            await safe_edit(q, text, reply_markup=_sniper_capital_keyboard(u))
 
         elif d == "sniper_capital":
-            risk = _sniper_risk(chat_id, u)
-            await safe_edit(q,
-                "⚙️ مدیریت سرمایه آزمایشی\n━━━━━━━━━━━━━━━━\n"
-                f"موجودی فعلی: {risk['balance']:.2f}$\n"
-                "مبلغ هر معامله = ۱٪ موجودی | مارتینگل غیرفعال\n"
-                "سقف: ۱۰ معامله/روز | توقف: ۳ باخت متوالی، ضرر روزانه ۳٪، سود روزانه ۵٪\n"
-                "با دکمه‌های زیر موجودی فعلی را تنظیم کن:",
-                reply_markup=_sniper_capital_keyboard())
+            await safe_edit(q, "مدیریت حساب اجرا:", reply_markup=_sniper_capital_keyboard(u))
 
-        elif d.startswith("sniper_setbal_"):
-            storage.set_paper_balance_target(chat_id, float(int(d.rsplit("_", 1)[1])))
+        elif d in ("exec_set_demo", "exec_set_real"):
+            _acc = "real" if d == "exec_set_real" else "demo"
+            storage.update_user(chat_id, exec_account=_acc)
             uu = storage.get_user(chat_id)
-            await safe_edit(q, f"✅ موجودی آزمایشی روی {storage.paper_balance(chat_id):.2f}$ تنظیم شد.",
-                            reply_markup=_sniper_capital_keyboard())
+            _has = bool(_creds_for(uu, _acc == "real")["ssid"])
+            _warn = "" if _has else "\n⚠️ فریم این حساب هنوز ثبت نشده است؛ قبل از شروع تحلیل از «➕ اضافه کردن اکانت (SSID)» آن را اضافه کن."
+            await safe_edit(q, f"✅ حساب اجرا روی {'🔴 واقعی' if _acc == 'real' else '🟢 دمو'} تنظیم شد.{_warn}",
+                            reply_markup=_sniper_capital_keyboard(uu))
 
-        elif d in ("sniper_bal_plus", "sniper_bal_minus"):
-            storage.adjust_paper_balance(chat_id, 100.0 if d.endswith("plus") else -100.0)
-            await safe_edit(q, f"✅ موجودی آزمایشی: {storage.paper_balance(chat_id):.2f}$",
-                            reply_markup=_sniper_capital_keyboard())
+        elif d.startswith("exec_stake_"):
+            _pct = float(d.rsplit("_", 1)[1])
+            storage.update_user(chat_id, stake_pct=_pct)
+            uu = storage.get_user(chat_id)
+            await safe_edit(q, f"✅ ریسک هر ترید روی {_pct:g}٪ از موجودی حساب تنظیم شد.",
+                            reply_markup=_sniper_capital_keyboard(uu))
+
 
         elif d == "sniper_stats":
             await safe_edit(q, _paper_stats_text(chat_id), reply_markup=_sniper_keyboard(u))
@@ -1760,9 +1931,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         elif d == "sniper_history":
             rows = storage.paper_trades(chat_id, limit=10)
             if not rows:
-                txt = "📜 تاریخچه معاملات آزمایشی\n\nهنوز معامله آزمایشی ثبت نشده است."
+                txt = "📜 تاریخچه معاملات\n\nهنوز معامله‌ای ثبت نشده است."
             else:
-                lines = ["📜 تاریخچه معاملات آزمایشی"]
+                lines = ["📜 تاریخچه معاملات"]
                 for r in rows:
                     em = {"win": "✅", "loss": "❌", "draw": "➖", "cancelled": "⛔"}.get(r["result"], "⏳")
                     lines.append(f"{em} {_asset_display(r['asset'])} {r['direction']} ({r.get('setup')}) | "
@@ -1775,7 +1946,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             trs = storage.paper_trades(chat_id, limit=1)
             if trs:
                 t = trs[0]
-                lines.append(f"آخرین معامله آزمایشی: {_asset_display(t['asset'])} {t['direction']} ({t.get('setup')}) | امتیاز {t.get('score')}/100 | نتیجه: {t.get('result')}")
+                lines.append(f"آخرین معامله: {_asset_display(t['asset'])} {t['direction']} ({t.get('setup')}) | امتیاز {t.get('score')}/100 | نتیجه: {t.get('result')}")
                 for c in [x for x in str(t.get("reasons") or "").split("\n") if x.strip()]:
                     lines.append(f"✅ {c}")
             rej = storage.last_sniper_rejection(chat_id)
@@ -2005,7 +2176,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif d in ("mode_setup", "mode_ai"):
         if d == "mode_setup":
-            if not (_creds_for(u, True)["ssid"] or _creds_for(u, False)["ssid"]):
+            if not (_creds_for(u, (u.get("exec_account") or "demo") != "real")["ssid"]):
                 await safe_edit(q,
                     "🎯 ترید با ستاپ\n❌ فریم auth ثبت نشده است.\n"
                     "از «➕ اضافه کردن اکانت (SSID)» اول فریم دمو را بفرست، بعد دوباره شروع را بزن.",
@@ -2015,10 +2186,10 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             sniper_tasks[chat_id] = asyncio.create_task(sniper_loop(chat_id, ctx.application))
             _has_ai = bool(aiclient.provider_order(storage.get_user(chat_id)))
             await safe_edit(q,
-                "🎯 ترید با ستاپ‌های Silent Sniper شروع شد (Paper آزمایشی)\n" +
+                "🎯 ترید با ستاپ‌های Silent Sniper شروع شد — اجرای روی حساب Pocket Option\n" +
                 ("✅ AI Gate فعال است؛ نظر AI در تصمیم ورود لحاظ می‌شود." if _has_ai else
                  "⚠️ کلید AI ثبت نشده؛ فعلاً فقط ستاپ‌ها تحلیل می‌کنند. از پنل «🤖 هوش مصنوعی» کلید را ثبت کن.") +
-                "\nبرای توقف، دکمه اصلی شروع ترید را دوباره بزن.",
+                f"حساب اجرا: {'🔴 واقعی (پول واقعی)' if (u.get('exec_account') or 'demo') == 'real' else '🟢 دمو'}\nبرای توقف، دکمه اصلی شروع ترید را دوباره بزن.",
                 reply_markup=main_menu(storage.get_user(chat_id)))
         else:
             if not aiclient.provider_order(u):
@@ -2029,7 +2200,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         [InlineKeyboardButton("🤖 پنل هوش مصنوعی", callback_data="ai_panel"),
                          InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")]]))
                 return
-            if not (_creds_for(u, True)["ssid"] or _creds_for(u, False)["ssid"]):
+            if not (_creds_for(u, (u.get("exec_account") or "demo") != "real")["ssid"]):
                 await safe_edit(q,
                     "🤖 ترید با هوش مصنوعی\n❌ فریم auth (برای داده بازار) ثبت نشده است.\n"
                     "از «➕ اضافه کردن اکانت (SSID)» اول فریم دمو را بفرست.",
@@ -2038,7 +2209,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             storage.update_user(chat_id, trade_mode="ai", sniper_enabled=1, ai_auto_analyze=1, auto_trade=0)
             ai_tasks[chat_id] = asyncio.create_task(ai_trade_loop(chat_id, ctx.application))
             await safe_edit(q,
-                "🤖 ترید با هوش مصنوعی شروع شد (Paper آزمایشی)\n"
+                "🤖 ترید با هوش مصنوعی شروع شد — اجرای روی حساب Pocket Option\n"
+                f"حساب اجرا: {'🔴 واقعی (پول واقعی)' if (u.get('exec_account') or 'demo') == 'real' else '🟢 دمو'}\n"
                 f"حداقل اعتماد AI برای باز کردن ترید: {int(storage.get_user(chat_id).get('ai_min_conf', 70) or 70)}٪\n"
                 "AI خودش جهت ترید و زمان آن (ورود بعدی + انقضای ۶۰ ثانیه) را مشخص می‌کند و سیگنال را همین‌جا می‌فرستد.\n"
                 "برای توقف، دکمه اصلی شروع ترید را دوباره بزن.",
@@ -2238,6 +2410,8 @@ async def log_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_error(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """خطاها را در لاگ ثبت و به کاربر هم گزارش می‌کند تا دیگر «سکوت» نبینیم."""
     log.exception("handler error: %s", ctx.error)
+    if isinstance(ctx.error, (TimedOut, NetworkError)):
+        return  # خطای موقت شبکه تلگرام: فقط در لاگ، بدون هشدار به کاربر
     try:
         if update and update.effective_chat:
             await ctx.bot.send_message(

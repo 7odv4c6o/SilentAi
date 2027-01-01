@@ -59,7 +59,9 @@ def init_db():
                 trade_mode TEXT DEFAULT 'setup',
                 ai_min_conf INTEGER DEFAULT 70,
                 live_feed INTEGER DEFAULT 1,
-                ai_prefilter INTEGER DEFAULT 1
+                ai_prefilter INTEGER DEFAULT 1,
+                exec_account TEXT DEFAULT 'demo',
+                stake_pct REAL DEFAULT 1.0
             )""")
         # مهاجرت دیتابیس‌های قدیمی: ستون‌های جدید را اضافه کن
         cols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
@@ -92,7 +94,9 @@ def init_db():
                           ("trade_mode", "TEXT DEFAULT 'setup'"),
                           ("ai_min_conf", "INTEGER DEFAULT 70"),
                           ("live_feed", "INTEGER DEFAULT 1"),
-                          ("ai_prefilter", "INTEGER DEFAULT 1")):
+                          ("ai_prefilter", "INTEGER DEFAULT 1"),
+                          ("exec_account", "TEXT DEFAULT 'demo'"),
+                          ("stake_pct", "REAL DEFAULT 1.0")):
             if name not in cols:
                 c.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
         # کپی توکن قدیمی (که دمو بود) به اسلات دمو
@@ -183,7 +187,8 @@ def get_user(chat_id: int) -> dict:
                        ("main_engine", "sniper"), ("ai_gate", 1),
                        ("sniper_level", "strict"), ("trade_mode", "setup"),
                        ("ai_min_conf", 70), ("live_feed", 1),
-                       ("ai_prefilter", 1)):
+                       ("ai_prefilter", 1), ("exec_account", "demo"),
+                       ("stake_pct", 1.0)):
             if u.get(_k) is None:
                 u[_k] = _d
         u["assets_list"] = [a for a in (u["assets"] or "").split(",") if a]
@@ -199,7 +204,8 @@ def update_user(chat_id: int, **fields):
                "sniper_enabled", "sniper_setup1", "sniper_setup2", "paper_initial_balance",
                "ai_google_key", "ai_openrouter_key", "ai_provider", "ai_auto_analyze",
                "ai_model_google", "ai_model_openrouter", "main_engine", "ai_gate",
-               "sniper_level", "trade_mode", "ai_min_conf", "live_feed", "ai_prefilter"}
+               "sniper_level", "trade_mode", "ai_min_conf", "live_feed", "ai_prefilter",
+               "exec_account", "stake_pct"}
     fields = {k: v for k, v in fields.items() if k in allowed}
     if not fields:
         return

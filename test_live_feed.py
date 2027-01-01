@@ -143,6 +143,12 @@ class LiveFeedTests(unittest.IsolatedAsyncioTestCase):
             async def disconnect(self):
                 return None
 
+            async def get_balance(self, timeout=8):
+                return 1000
+
+            async def place_order(self, asset, amount, direction, duration=60):
+                return {"ok": True, "profit": 9.2, "order_id": "T1"}
+
             async def get_asset_catalog(self):
                 return [{"asset": "EURUSD_otc", "active": True, "payout": 92, "is_otc": True}]
 
@@ -206,7 +212,11 @@ class CheckedFeedTests(unittest.IsolatedAsyncioTestCase):
                     {"direction": None, "indicators": {}})
 
         async def fake_scan(client, item, u, t5, t15):
-            raise AssertionError("در strict با M15 خنثی نباید اسکن M1 انجام شود")
+            return {"asset": item["asset"], "payout": item.get("payout"), "market_type": "OTC",
+                    "analysis": {"direction": "CALL", "score": 30, "eligible": False,
+                                 "display_only": False, "rejections": ["No liquidity sweep"],
+                                 "checks_passed": []},
+                    "entry_candle": {}, "closed_last": {}}
 
         u = storage.get_user(self.chat)  # strict پیش‌فرض
         with mock.patch.object(bot, "_htf_trends", fake_htf), \
@@ -219,7 +229,7 @@ class CheckedFeedTests(unittest.IsolatedAsyncioTestCase):
         feed = bot._sniper_feed_text(collected, u)
         self.assertIn("EUR/USD", feed)
         self.assertIn("GBP/USD", feed)
-        self.assertIn("هم‌جهت نیست", feed)
+        self.assertIn("امتیاز 30/100", feed)   # هر دو ارز امتیاز واقعی گرفتند
         self.assertIn("CALL", feed)
 
     async def test_htf_insufficient_data_not_long_cached(self):
@@ -315,6 +325,97 @@ class HistoryFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(t5.get("_n", 0), 215)
         self.assertGreaterEqual(t15.get("_n", 0), 215)
 
+
+class LoopResilienceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        storage.DB_PATH = os.path.join(self.tmp.name, "test.db")
+        storage.init_db()
+        import bot
+        self.bot = bot
+        self.chat = 993555
+        bot.sniper_last.pop(self.chat, None)
+
+    async def asyncTearDown(self):
+        t = self.bot.sniper_tasks.pop(self.chat, None)
+        if t and not t.done():
+            t.cancel()
+        self.tmp.cleanup()
+
+    async def test_on_error_suppresses_timedout(self):
+        from telegram.error import TimedOut
+        sent = []
+
+        class FakeBot:
+            async def send_message(self, chat_id, text):
+                sent.append(text)
+
+        upd = types.SimpleNamespace(effective_chat=types.SimpleNamespace(id=self.chat),
+                                    callback_query=None)
+        ctx = types.SimpleNamespace(error=TimedOut("Timed out"), bot=FakeBot())
+        await self.bot.on_error(upd, ctx)
+        self.assertEqual(sent, [])
+
+    async def test_on_error_reports_generic(self):
+        sent = []
+
+        class FakeBot:
+            async def send_message(self, chat_id, text):
+                sent.append(text)
+
+        upd = types.SimpleNamespace(effective_chat=types.SimpleNamespace(id=self.chat),
+                                    callback_query=None)
+        ctx = types.SimpleNamespace(error=ValueError("boom"), bot=FakeBot())
+        await self.bot.on_error(upd, ctx)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("ValueError", sent[0])
+
+    async def test_sniper_loop_survives_collect_error(self):
+        bot = self.bot
+        storage.update_user(self.chat, demo_ssid="fakedemotoken1234567890", sniper_enabled=1)
+
+        class FakeClient:
+            simulation = False
+            connected_region = "fake"
+
+            async def connect(self, timeout=25):
+                return True
+
+            async def disconnect(self):
+                return None
+
+            async def get_candles(self, *a, **k):
+                return []
+
+        calls = {"n": 0}
+
+        async def flaky_collect(client, u, cache):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient boom")
+            return {"min_pay": 90, "universe": 1, "aligned": 0, "duration": 0.5,
+                    "level": "x", "trend_mode": "balanced", "min_score": 80,
+                    "checked": [{"asset": "EURUSD_otc", "payout": 92, "t5": "CALL",
+                                 "t15": None, "aligned": True, "n5": 300, "n15": 250,
+                                 "why5": "", "why15": ""}],
+                    "scans": []}
+
+        app = types.SimpleNamespace(bot=FakeBot())
+        with mock.patch.object(bot, "_make_data_client", lambda u: FakeClient()), \
+                mock.patch.object(bot, "_sniper_collect", flaky_collect):
+            task = asyncio.create_task(bot.sniper_loop(self.chat, app))
+            bot.sniper_tasks[self.chat] = task
+            await asyncio.sleep(4.5)
+            alive = not task.done()
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self.assertTrue(alive, "حلقه نباید با یک خطای موقت بمیرد")
+        self.assertGreaterEqual(calls["n"], 2)
+        all_texts = app.bot.sent + app.bot.edited
+        self.assertTrue(any("EUR/USD" in t for t in all_texts), all_texts)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

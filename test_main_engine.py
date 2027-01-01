@@ -161,9 +161,18 @@ class MainEngineTests(unittest.IsolatedAsyncioTestCase):
                                 "summary_fa": "جمع‌بندی AI", "reasons_fa": ["دلیل AI"], "risks_fa": []},
                     "raw": "{}", "error": ""}
 
+        class FakeClient:
+            simulation = False
+
+            async def get_balance(self, timeout=8):
+                return 1000
+
+            async def place_order(self, asset, amount, direction, duration=60):
+                return {"ok": True, "profit": 9.2, "order_id": "T1"}
+
         app = types.SimpleNamespace(bot=FakeBot())
         with mock.patch.object(self.bot.aiclient, "analyze_signal", fake_analyze):
-            tid = await self.bot._open_paper_trade(app, chat, storage.get_user(chat), scan)
+            tid = await self.bot._open_account_trade(app, chat, storage.get_user(chat), scan, FakeClient())
         return tid, app, calls
 
     async def test_ai_gate_blocks_no_trade(self):
