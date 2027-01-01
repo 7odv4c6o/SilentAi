@@ -40,7 +40,7 @@ from pocket_client import PocketClient, parse_auth_frame
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("bot")
-BOT_BUILD = "2027-01-01-tickfix1"
+BOT_BUILD = "2027-01-01-candlestart1"
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 tasks: dict[int, asyncio.Task] = {}
@@ -595,6 +595,10 @@ def _smart_snapshot_text(chat_id: int) -> str:
         _rs = (st.get("last_reasons") or [""])[0]
         if _rs:
             lines.append(f"   {_rs}")
+        if st.get("pending"):
+            lines.append(f"   ⏳ در انتظار استارت کندل: {st['pending']}")
+        if st.get("pending_note"):
+            lines.append(f"   {st['pending_note']}")
         _st_state = st.get("entry_state") or ""
         _st_prob = st.get("prob_win")
         if _st_state or _st_prob is not None:
@@ -824,6 +828,7 @@ async def smart_loop(chat_id: int, app):
     catalog_cache = {"t": 0.0, "items": []}
     feed_last_sent = 0.0
     traded_keys = set()
+    _pending_smart: dict = {}
     risk_mgr = SmartRiskManager(cfg)
     strat.predictor = predictor
     _train_running = False
@@ -941,6 +946,151 @@ async def smart_loop(chat_id: int, app):
                         closed_cache[asset] = (c_open_t, closed)
                     else:
                         closed = _ck[1]
+                    _pend = _pending_smart.get(asset)
+                    if _pend and c_open_t > int(_pend.get("signal_candle") or 0):
+                        _bnd_ts = int(_pend["signal_candle"]) + 60
+                        _late_s = now_ts - _bnd_ts
+                        _sig_c = None
+                        for _cc0 in (closed or []):
+                            if int(_cc0.get("time") or 0) == int(_pend["signal_candle"]):
+                                _sig_c = _cc0
+                        _confirm_ok = True
+                        _cancel_reason = ""
+                        if _late_s > 20:
+                            _confirm_ok = False
+                            _cancel_reason = f"اجرا {_late_s:.0f} ثانیه دیر شد؛ ورود از دست رفت"
+                        elif _sig_c is not None:
+                            _so = float(_sig_c.get("open") or 0)
+                            _sc = float(_sig_c.get("close") or 0)
+                            _sh = float(_sig_c.get("high") or _sc)
+                            _sl = float(_sig_c.get("low") or _so)
+                            _srng = abs(_sh - _sl) or abs(_sc - _so)
+                            _sopp = (_so - _sc) if _pend["direction"] == "CALL" else (_sc - _so)
+                            if _srng > 0 and _sopp > 0.3 * _srng:
+                                _confirm_ok = False
+                                _cancel_reason = "کندل سیگنال مخالف بسته شد (برگشت)؛ ورود در استارت کندل کنسل شد"
+                        _pending_smart.pop(asset, None)
+                        st["pending"] = ""
+                        if not _confirm_ok:
+                            st["pending_note"] = f"⏳ ورود سر کندل {_pend['direction']} لغو شد: {_cancel_reason}"
+                            log.info("smart pending cancelled %s %s: %s", chat_id, asset, _cancel_reason)
+                        else:
+                            _pdec = _pend["dec"]
+                            _pkey = _pend["key"]
+                            bal = await _account_balance(client, chat_id)
+                            _risk_ok = True
+                            _amount = 0
+                            if getattr(cfg, "risk_protection", True):
+                                _ok_r, _reason_r, _amount = risk_mgr.check(
+                                    [t for t in storage.paper_trades(chat_id, limit=300) if t.get("setup") == "smart_pressure"],
+                                    bal, None, _pkey, now_ts)
+                                if not _ok_r:
+                                    smart_last[chat_id]["status"] = _reason_r
+                                    log.info("smart trade %s %s رد شد (ریسک): %s", chat_id, asset, _reason_r)
+                                    _risk_ok = False
+                            else:
+                                if bal is None or float(bal) < 1.0:
+                                    smart_last[chat_id]["status"] = "موجودی حساب مشخص نیست"
+                                    _risk_ok = False
+                                else:
+                                    _amount = max(1.0, round(float(bal) * float(cfg.amount_pct or 0.5) / 100.0, 2))
+                            if _risk_ok:
+                                _amount = _stake_amount(storage.get_user(chat_id), _amount, bal)
+                                if getattr(cfg, "majority_pressure_mode", False) or getattr(cfg, "expiry_mode", "") == "same_candle":
+                                    _dur = 60
+                                else:
+                                    _dur = int(_pdec.duration or 60)
+                                _dur = max(int(cfg.broker_min_expiry or 5), min(_dur, int(cfg.broker_max_expiry or 3600)))
+                                _target_exp = c_open_t + _dur
+                                _mtype = sniper.classify_market(asset, item.get("is_otc"))
+                                _preasons = list(_pdec.reasons or []) + ["ورود در استارت کندل با تأیید کندل بسته‌شده"]
+                                tid = storage.add_paper_trade(
+                                    chat_id, asset, _pdec.action, "smart_pressure", int(_pdec.score or 0),
+                                    _amount, payout, _open_eff, c_open_t, _target_exp,
+                                    _mtype, _pkey, _preasons)
+                                if tid is None:
+                                    traded_keys.add(_pkey)
+                                else:
+                                    traded_keys.add(_pkey)
+                                    st["pending_note"] = f"✅ ورود در استارت کندل انجام شد: {_pdec.action} | مدت {_dur} ثانیه"
+                                    _text0 = format_smart_signal(
+                                        asset=asset, display=_asset_display(asset), direction=_pdec.action,
+                                        score=_pdec.score, buy_p=_pdec.buy_pressure, sell_p=_pdec.sell_pressure,
+                                        pressure_source=_pdec.pressure_source, amount=_amount, duration=_dur,
+                                        entry_price=_open_eff, entry_text=_fmt_ts(c_open_t),
+                                        expiry_text=_fmt_ts(_target_exp),
+                                        account_label=_acct_label, reasons=_preasons)
+                                    _msg = await app.bot.send_message(chat_id, _text0, reply_markup=_signal_keyboard(False))
+                                    storage.set_paper_message(tid, _msg.message_id)
+                                    try:
+                                        _ores = await asyncio.wait_for(
+                                            client.place_order(asset, _amount, _pdec.action, _dur), timeout=_dur + 120)
+                                    except Exception:
+                                        log.exception("smart place_order failed/timeout")
+                                        _ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
+                                    _now2 = time.time()
+                                    if _ores.get("ok"):
+                                        _profit = round(float(_ores.get("profit") or 0), 8)
+                                        _result = "win" if _profit > 0 else ("loss" if _profit < 0 else "draw")
+                                        storage.close_paper_trade(tid, _result, _profit, 0.0, _now2)
+                                        try:
+                                            samples.append({"features": _pdec.features,
+                                                            "label": 1 if _result == "win" else (0 if _result == "loss" else None),
+                                                            "asset": asset, "candle_open": _pend["signal_candle"], "direction": _pdec.action,
+                                                            "mh_features": _pdec.mh_features, "horizon_sec": _dur,
+                                                            "mh_label": (1 if _result == "win" else (0 if _result == "loss" else None))})
+                                        except Exception:
+                                            pass
+                                        _bal_line = f"\n💳 موجودی حساب: {bal + _profit:.2f}$" if bal is not None else ""
+                                        if _result == "win":
+                                            _block = f"✅ نتیجه: WIN\n💰 سود: +{_profit:.2f}${_bal_line}"
+                                        elif _result == "loss":
+                                            _block = f"❌ نتیجه: LOSS\n💸 ضرر: {_profit:.2f}${_bal_line}"
+                                        else:
+                                            _block = f"➖ نتیجه: DRAW (مساوی — بدون سود/ضرر){_bal_line}"
+                                        if _ores.get("order_id"):
+                                            _block += f"\n🧾 سفارش Pocket Option: {_ores['order_id']}"
+                                    else:
+                                        storage.close_paper_trade(tid, "cancelled", 0.0, 0.0, _now2)
+                                        _block = f"❌ سفارش ثبت نشد:\n{str(_ores.get('error') or 'خطای نامشخص')[:250]}"
+                                    if getattr(cfg, "self_learning", True):
+                                        try:
+                                            _mh = _pdec.mh_features or {}
+                                            journal.append_trade(build_trade_record(
+                                                asset=asset, market_type=_mtype, direction=_pdec.action,
+                                                entry_ts=float(c_open_t), entry_price=_open_eff,
+                                                buy_pressure=_pdec.buy_pressure, sell_pressure=_pdec.sell_pressure,
+                                                persistence=_pdec.pressure_persistence,
+                                                momentum_velocity=float(_mh.get("velocity_bps") or 0),
+                                                volatility=float(_mh.get("range_bps") or 0) or None,
+                                                candle_structure={"body_ratio": _mh.get("body_ratio"),
+                                                                  "upper_wick_ratio": _mh.get("upper_wick_ratio"),
+                                                                  "lower_wick_ratio": _mh.get("lower_wick_ratio"),
+                                                                  "close_position": _mh.get("close_position")},
+                                                payout=payout, entry_state=_pdec.entry_state, prob_win=_pdec.prob_win, ev=_pdec.ev,
+                                                scores={"call": _pdec.score_call, "put": _pdec.score_put}, reasons=_preasons,
+                                                mh_features=_mh, analysis_duration=float(_pdec.elapsed or 0),
+                                                price_path=st.get("price_hist") or [], expiration_duration=_dur,
+                                                expiration_ts=float(_target_exp),
+                                                trade_result=_result if _ores.get("ok") else "cancelled"))
+                                        except Exception:
+                                            log.exception("smart journal append failed")
+                                    _final = format_smart_signal(
+                                        asset=asset, display=_asset_display(asset), direction=_pdec.action,
+                                        score=_pdec.score, buy_p=_pdec.buy_pressure, sell_p=_pdec.sell_pressure,
+                                        pressure_source=_pdec.pressure_source, amount=_amount, duration=_dur,
+                                        entry_price=_open_eff, entry_text=_fmt_ts(c_open_t),
+                                        expiry_text=_fmt_ts(_target_exp),
+                                        account_label=_acct_label, reasons=_preasons, result_block=_block)
+                                    try:
+                                        await app.bot.edit_message_text(_final, chat_id=chat_id, message_id=_msg.message_id,
+                                                                        reply_markup=_signal_keyboard(True))
+                                    except Exception:
+                                        try:
+                                            await app.bot.send_message(chat_id, _final, reply_markup=_signal_keyboard(True))
+                                        except Exception:
+                                            pass
+                            continue
                     try:
                         _t5, _t15 = await _htf_trends(client, asset, trend_cache)
                         _m5d, _m15d = _t5.get("direction"), _t15.get("direction")
@@ -987,7 +1137,7 @@ async def smart_loop(chat_id: int, app):
                     if dec.action not in ("CALL", "PUT"):
                         continue
                     key = f"{asset}|smart|{dec.action}|{c_open_t}"
-                    if key in traded_keys:
+                    if key in traded_keys or asset in _pending_smart:
                         continue
                     if getattr(cfg, "self_learning", True) and getattr(cfg, "majority_pressure_mode", False):
                         _lb = _smart_learned_block(chat_id, asset, dec.action)
@@ -995,115 +1145,13 @@ async def smart_loop(chat_id: int, app):
                             smart_last[chat_id]["status"] = _lb
                             log.info("smart learned guard: %s", _lb)
                             continue
-                    bal = await _account_balance(client, chat_id)
-                    if getattr(cfg, "risk_protection", True):
-                        _ok_r, _reason_r, _amount = risk_mgr.check(
-                            [t for t in storage.paper_trades(chat_id, limit=300) if t.get("setup") == "smart_pressure"],
-                            bal, None, key, now_ts)
-                        if not _ok_r:
-                            smart_last[chat_id]["status"] = _reason_r
-                            log.info("smart trade %s %s رد شد (ریسک): %s", chat_id, asset, _reason_r)
-                            continue
-                    else:
-                        # حفاظت ریسک خاموش: فقط موجودی معتبر و کیل‌سوئیچ (بالای حلقه) بررسی می‌شود
-                        if bal is None or float(bal) < 1.0:
-                            smart_last[chat_id]["status"] = "موجودی حساب مشخص نیست"
-                            continue
-                        _amount = max(1.0, round(float(bal) * float(cfg.amount_pct or 0.5) / 100.0, 2))
-                    _amount = _stake_amount(storage.get_user(chat_id), _amount, bal)
-                    _dur = int(dec.duration or 60)
-                    _mtype = sniper.classify_market(asset, item.get("is_otc"))
-                    tid = storage.add_paper_trade(
-                        chat_id, asset, dec.action, "smart_pressure", int(dec.score or 0),
-                        _amount, payout, dec.entry_price, c_open_t, int(dec.target_expiry or (c_open_t + 60)),
-                        _mtype, key, list(dec.reasons or []))
-                    if tid is None:
-                        traded_keys.add(key)
-                        continue
-                    traded_keys.add(key)
-                    tr = {"id": tid, "asset": asset, "direction": dec.action, "setup": "smart_pressure",
-                          "score": int(dec.score or 0), "amount": _amount, "payout": payout,
-                          "entry_price": dec.entry_price, "entry_time": c_open_t,
-                          "expiry_time": int(dec.target_expiry or (c_open_t + 60)),
-                          "market_type": _mtype, "exec_label": _acct_label,
-                          "reasons": "\n".join(dec.reasons or [])}
-                    _text0 = format_smart_signal(
-                        asset=asset, display=_asset_display(asset), direction=dec.action,
-                        score=dec.score, buy_p=dec.buy_pressure, sell_p=dec.sell_pressure,
-                        pressure_source=dec.pressure_source, amount=_amount, duration=_dur,
-                        entry_price=dec.entry_price, entry_text=_fmt_ts(c_open_t),
-                        expiry_text=_fmt_ts(int(dec.target_expiry or (c_open_t + 60))),
-                        account_label=_acct_label, reasons=dec.reasons)
-                    _msg = await app.bot.send_message(chat_id, _text0, reply_markup=_signal_keyboard(False))
-                    storage.set_paper_message(tid, _msg.message_id)
-                    try:
-                        _ores = await asyncio.wait_for(
-                            client.place_order(asset, _amount, dec.action, _dur), timeout=_dur + 120)
-                    except Exception:
-                        log.exception("smart place_order failed/timeout")
-                        _ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
-                    _now2 = time.time()
-                    if _ores.get("ok"):
-                        _profit = round(float(_ores.get("profit") or 0), 8)
-                        _result = "win" if _profit > 0 else ("loss" if _profit < 0 else "draw")
-                        storage.close_paper_trade(tid, _result, _profit, 0.0, _now2)
-                        try:
-                            samples.append({"features": dec.features,
-                                            "label": 1 if _result == "win" else (0 if _result == "loss" else None),
-                                            "asset": asset, "candle_open": c_open_t, "direction": dec.action,
-                                            "mh_features": dec.mh_features, "horizon_sec": _dur,
-                                            "mh_label": (1 if _result == "win" else (0 if _result == "loss" else None))})
-                        except Exception:
-                            pass
-                        _bal_line = f"\n💳 موجودی حساب: {bal + _profit:.2f}$" if bal is not None else ""
-                        if _result == "win":
-                            _block = f"✅ نتیجه: WIN\n💰 سود: +{_profit:.2f}${_bal_line}"
-                        elif _result == "loss":
-                            _block = f"❌ نتیجه: LOSS\n💸 ضرر: {_profit:.2f}${_bal_line}"
-                        else:
-                            _block = f"➖ نتیجه: DRAW (مساوی — بدون سود/ضرر){_bal_line}"
-                        if _ores.get("order_id"):
-                            _block += f"\n🧾 سفارش Pocket Option: {_ores['order_id']}"
-                    else:
-                        storage.close_paper_trade(tid, "cancelled", 0.0, 0.0, _now2)
-                        _block = f"❌ سفارش ثبت نشد:\n{str(_ores.get('error') or 'خطای نامشخص')[:250]}"
-                    if getattr(cfg, "self_learning", True):
-                        try:
-                            _mh = dec.mh_features or {}
-                            journal.append_trade(build_trade_record(
-                                asset=asset, market_type=_mtype, direction=dec.action,
-                                entry_ts=float(c_open_t + float(dec.elapsed or 0)), entry_price=dec.entry_price,
-                                buy_pressure=dec.buy_pressure, sell_pressure=dec.sell_pressure,
-                                persistence=dec.pressure_persistence,
-                                momentum_velocity=float(_mh.get("velocity_bps") or 0),
-                                volatility=float(_mh.get("range_bps") or 0) or None,
-                                candle_structure={"body_ratio": _mh.get("body_ratio"),
-                                                  "upper_wick_ratio": _mh.get("upper_wick_ratio"),
-                                                  "lower_wick_ratio": _mh.get("lower_wick_ratio"),
-                                                  "close_position": _mh.get("close_position")},
-                                payout=payout, entry_state=dec.entry_state, prob_win=dec.prob_win, ev=dec.ev,
-                                scores={"call": dec.score_call, "put": dec.score_put}, reasons=dec.reasons,
-                                mh_features=_mh, analysis_duration=float(dec.elapsed or 0),
-                                price_path=st.get("price_hist") or [], expiration_duration=_dur,
-                                expiration_ts=float(dec.target_expiry or (c_open_t + _dur)),
-                                trade_result=_result if _ores.get("ok") else "cancelled"))
-                        except Exception:
-                            log.exception("smart journal append failed")
-                    _final = format_smart_signal(
-                        asset=asset, display=_asset_display(asset), direction=dec.action,
-                        score=dec.score, buy_p=dec.buy_pressure, sell_p=dec.sell_pressure,
-                        pressure_source=dec.pressure_source, amount=_amount, duration=_dur,
-                        entry_price=dec.entry_price, entry_text=_fmt_ts(c_open_t),
-                        expiry_text=_fmt_ts(int(dec.target_expiry or (c_open_t + 60))),
-                        account_label=_acct_label, reasons=dec.reasons, result_block=_block)
-                    try:
-                        await app.bot.edit_message_text(_final, chat_id=chat_id, message_id=_msg.message_id,
-                                                        reply_markup=_signal_keyboard(True))
-                    except Exception:
-                        try:
-                            await app.bot.send_message(chat_id, _final, reply_markup=_signal_keyboard(True))
-                        except Exception:
-                            pass
+                    # ورود در استارت کندل بعد: سیگنال اینجا ثبت می‌شود و در مرز کندل بعد
+                    # با تأیید کندل بسته‌شده اجرا می‌شود (نه وسط کندلِ در حال حرکت).
+                    _pending_smart[asset] = {"dec": dec, "key": key, "direction": dec.action,
+                                             "signal_candle": c_open_t, "payout": payout}
+                    st["pending"] = f"{dec.action} ← ورود در استارت کندل بعد"
+                    st["pending_note"] = ""
+                    log.info("smart pending entry at next candle start: %s %s candle=%s", chat_id, asset, c_open_t)
                 if _pending_opps and getattr(cfg, "self_learning", True):
                     _now_r = time.time()
                     for _k in list(_pending_opps.keys()):

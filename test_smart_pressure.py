@@ -309,11 +309,12 @@ class BotPanelTests(unittest.IsolatedAsyncioTestCase):
                 # تیک واقعی استریم شبیه‌سازی‌شده: صعودی از ابتدای کندل جاری
                 if self._open_t is None:
                     return []
-                n = min(self._poll, 20)
+                n = 20
                 _now = time.time()
                 return [{"ts": _now - (n - i), "price": 1.1000 + i * 0.0002} for i in range(n + 1)]
 
             async def place_order(self, asset, amount, direction, duration=60):
+                self._open_t_at_order = self._open_t
                 self.orders.append((asset, amount, direction, duration))
                 return {"ok": True, "profit": round(float(amount) * 0.9, 2), "order_id": "SMT1"}
 
@@ -323,6 +324,13 @@ class BotPanelTests(unittest.IsolatedAsyncioTestCase):
                     self._open_t = int(now) - 18
                 if tf == 60 and count <= 3:
                     self._poll += 1
+                    # زمان شبیه‌سازی‌شده سریع‌تر می‌گذرد تا گذر کندل در تست دیده شود،
+                    # ولی _open_t با ساعت واقعی سازگار می‌ماند (elapsed هر پول حدود ۷ ثانیه جلو می‌رود)
+                    _elapsed = (now - self._open_t) + self._poll * 6
+                    while _elapsed >= 60:
+                        self._open_t += 60
+                        _elapsed -= 60
+                    self._open_t = int(now - _elapsed)
                     op = 1.1000
                     price = op + min(self._poll, 20) * 0.0002
                     return [{"time": self._open_t - 60, "open": op - 0.0005, "high": op - 0.0001,
@@ -379,6 +387,7 @@ class BotPanelTests(unittest.IsolatedAsyncioTestCase):
         rows = [t for t in storage.paper_trades(self.chat) if t.get("setup") == "smart_pressure"]
         self.assertTrue(rows)
         self.assertEqual(rows[-1]["result"], "win")
+        self.assertEqual(rows[-1]["entry_time"], fake._open_t_at_order)  # ورود در استارت کندل، نه وسط آن
 
 
 if __name__ == "__main__":
