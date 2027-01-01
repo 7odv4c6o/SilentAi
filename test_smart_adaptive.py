@@ -428,5 +428,223 @@ class FastStartTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("تحلیل زنده", t)
 
 
+
+class SignalParserTests(unittest.TestCase):
+    def test_parse_copy_signal_from_screenshot_shape(self):
+        from pocket_client import parse_signal_payloads, normalize_signal_asset
+        self.assertEqual(normalize_signal_asset("EUR/HUF OTC"), "EURHUF_otc")
+        self.assertEqual(normalize_signal_asset("#AAPL OTC"), "AAPL_otc")
+        out = parse_signal_payloads({"asset": "EUR/HUF OTC", "direction": "sell",
+                                     "duration": 60, "amount": 1, "id": "sig-1"})
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["asset"], "EURHUF_otc")
+        self.assertEqual(out[0]["direction"], "PUT")
+        self.assertEqual(out[0]["duration"], 60)
+
+    def test_non_signal_frames_ignored(self):
+        from pocket_client import parse_signal_payloads
+        self.assertEqual(parse_signal_payloads({"candles": [{"open": 1, "close": 2}]}), [])
+        self.assertEqual(parse_signal_payloads({"event": "updateStream", "data": {"open": 1}}), [])
+        out = parse_signal_payloads([{"symbol": "GBPUSD_otc", "type": "buy", "expiry_time": 1893456000}])
+        self.assertEqual(out[0]["direction"], "CALL")
+        self.assertEqual(out[0]["expiry_ts"], 1893456000.0)
+
+
+class SmartAssetPickAndCountsTests(unittest.TestCase):
+    def test_preferred_liquid_assets_first(self):
+        import bot as _bot
+        cat = [
+            {"asset": "#AAPL_otc", "active": True, "payout": 95, "is_otc": True},
+            {"asset": "#MSFT_otc", "active": True, "payout": 94, "is_otc": True},
+            {"asset": "GBPUSD_otc", "active": True, "payout": 90, "is_otc": True},
+            {"asset": "EURUSD_otc", "active": True, "payout": 92, "is_otc": True},
+            {"asset": "USDJPY_otc", "active": True, "payout": 88, "is_otc": True},
+            {"asset": "AUDUSD_otc", "active": True, "payout": 87, "is_otc": True},
+            {"asset": "USDCAD_otc", "active": True, "payout": 86, "is_otc": True},
+            {"asset": "EURGBP_otc", "active": True, "payout": 85, "is_otc": True},
+        ]
+        picked = _bot._smart_pick_assets(cat, SmartCandleConfig())
+        names = [c["asset"] for c in picked]
+        self.assertEqual(names[0], "EURUSD_otc")
+        self.assertNotIn("#AAPL_otc", names)
+        self.assertLessEqual(len(names), 6)
+
+    def test_tick_counts_in_decision(self):
+        closed = _closed_series()
+        op = closed[-1]["close"]
+        ticks = _bull(op)
+        cur = ticks[-1]["price"]
+        dec = _decide(SmartCandleConfig(min_score=70, expiry_mode="same_candle"),
+                      ticks, op, cur, op - 0.0001, cur, closed)
+        self.assertEqual(dec.tick_up, 22)
+        self.assertEqual(dec.tick_down, 0)
+        self.assertTrue(dec.pressure_valid)
+
+    def test_learned_guard_blocks_losing_combo(self):
+        import bot as _bot
+        from strategies.smart_candle_pressure.self_learning import SelfLearningStore
+        with tempfile.TemporaryDirectory() as td:
+            _old = _bot._SMART_DATA_DIR
+            _bot._SMART_DATA_DIR = td
+            try:
+                store = SelfLearningStore(os.path.join(td, "smart_journal.jsonl"))
+                for _i in range(7):
+                    store.append_trade({"record_type": "trade", "asset": "EURUSD_otc",
+                                        "selected_direction": "CALL", "trade_result": "loss",
+                                        "payout": 90})
+                blocked = _bot._smart_learned_block(999, "EURUSD_otc", "CALL")
+                self.assertIn("یادگیری ژورنال", blocked)
+                self.assertEqual(_bot._smart_learned_block(999, "EURUSD_otc", "PUT"), "")
+                self.assertEqual(_bot._smart_learned_block(999, "GBPUSD_otc", "CALL"), "")
+            finally:
+                _bot._SMART_DATA_DIR = _old
+
+
+class CopySignalLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.mkdtemp()
+        storage.DB_PATH = os.path.join(self.tmp, "copy_bot.db")
+        storage.init_db()
+        self.chat = 909090
+        import bot
+        self.bot = bot
+        self._old_data_dir = bot._SMART_DATA_DIR
+        bot._SMART_DATA_DIR = os.path.join(self.tmp, "data")
+        os.makedirs(bot._SMART_DATA_DIR, exist_ok=True)
+        storage.get_user(self.chat)
+        storage.update_user(self.chat, demo_ssid="fakedemotoken1234567890", exec_account="demo")
+
+    async def asyncTearDown(self):
+        for d in (self.bot.copy_tasks, self.bot.smart_tasks, self.bot.sniper_tasks, self.bot.ai_tasks):
+            t = d.pop(self.chat, None)
+            if t and not t.done():
+                t.cancel()
+        self.bot._SMART_DATA_DIR = getattr(self, "_old_data_dir", self.bot._SMART_DATA_DIR)
+
+    def _fake_client(self, signals):
+        bot_mod = self.bot
+
+        class FakeClient:
+            simulation = False
+            connected_region = "fake"
+            signal_frames_seen = 3
+
+            def __init__(self):
+                self.orders = []
+                self._sigs = list(signals)
+
+            async def connect(self, timeout=15):
+                return True
+
+            async def disconnect(self):
+                return None
+
+            async def get_asset_catalog(self):
+                return [{"asset": "EURHUF_otc", "active": True, "payout": 85, "is_otc": True}]
+
+            async def get_balance(self, timeout=8):
+                return 10000
+
+            def pop_signals(self):
+                out, self._sigs = self._sigs, []
+                return out
+
+            async def get_candles(self, asset, tf=60, count=60, min_count=None, wait_seconds=8):
+                return [{"time": int(time.time()) - 60, "open": 1.1, "high": 1.101, "low": 1.099, "close": 1.1}]
+
+            async def place_order(self, asset, amount, direction, duration=60):
+                self.orders.append((asset, amount, direction, duration))
+                return {"ok": True, "profit": round(float(amount) * 0.85, 2), "order_id": "CPY1"}
+
+        return FakeClient()
+
+    async def _run_loop(self, fake, seconds=6):
+        class FakeBot:
+            def __init__(self):
+                self.sent = []
+                self.edited = []
+
+            async def send_message(self, chat_id, text, reply_markup=None):
+                self.sent.append(text)
+                return types.SimpleNamespace(message_id=888)
+
+            async def edit_message_text(self, text, chat_id=None, message_id=None, reply_markup=None):
+                self.edited.append(text)
+
+        app = types.SimpleNamespace(bot=FakeBot())
+        with mock.patch.object(self.bot, "_make_exec_client", lambda u: fake):
+            task = asyncio.create_task(self.bot.copy_signal_loop(self.chat, app))
+            self.bot.copy_tasks[self.chat] = task
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                if fake.orders or (self.bot.copy_last.get(self.chat) or {}).get("n_skipped"):
+                    break
+                await asyncio.sleep(0.3)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        return app
+
+    async def test_fresh_signal_copied_with_its_duration(self):
+        sig = {"asset": "EURHUF_otc", "asset_raw": "EUR/HUF OTC", "direction": "PUT",
+               "amount": 1.0, "duration": 30, "expiry_ts": None, "remaining": None,
+               "signal_id": "fresh-1", "_received_ts": time.time()}
+        fake = self._fake_client([sig])
+        await self._run_loop(fake)
+        self.assertTrue(fake.orders, "fresh signal was not copied")
+        self.assertEqual(fake.orders[0][0], "EURHUF_otc")
+        self.assertEqual(fake.orders[0][2], "PUT")
+        self.assertEqual(fake.orders[0][3], 30)
+        rows = [t for t in storage.paper_trades(self.chat) if t.get("setup") == "copy_signal"]
+        self.assertTrue(rows)
+        self.assertEqual(rows[-1]["result"], "win")
+
+    async def test_stale_signal_skipped_by_arrival_time(self):
+        sig = {"asset": "EURHUF_otc", "asset_raw": "EUR/HUF OTC", "direction": "CALL",
+               "amount": 1.0, "duration": 60, "expiry_ts": None, "remaining": None,
+               "signal_id": "stale-1", "_received_ts": time.time() - 300}
+        fake = self._fake_client([sig])
+        await self._run_loop(fake, seconds=5)
+        self.assertEqual(fake.orders, [])
+        self.assertGreaterEqual((self.bot.copy_last.get(self.chat) or {}).get("n_skipped", 0), 1)
+
+    async def test_account_selector_demo_then_real_confirm(self):
+        # دمو: force_demo و اسلات دمو
+        cid = self.chat
+
+        class Q:
+            def __init__(self):
+                self.message = types.SimpleNamespace(chat_id=cid, message_id=42)
+                self.data = ""
+                self.edits = []
+
+            async def answer(self, *a, **k):
+                pass
+
+            async def edit_message_text(self, text, reply_markup=None, **k):
+                self.edits.append((text, reply_markup))
+
+        async def press(data):
+            q = Q()
+            q.data = data
+            ctx = types.SimpleNamespace(application=types.SimpleNamespace(bot=None), user_data={})
+            await self.bot.on_button(types.SimpleNamespace(callback_query=q), ctx)
+            return q.edits[-1] if q.edits else ("", None)
+
+        t, _ = await press("smart_acc_demo")
+        self.assertIn("دمو تنظیم شد", t)
+        self.assertEqual(storage.get_user(cid).get("exec_account"), "demo")
+        self.assertTrue(self.bot._smart_cfg(cid).force_demo)
+        t, _ = await press("smart_acc_real")
+        self.assertIn("تأیید", t)
+        self.assertEqual(storage.get_user(cid).get("exec_account"), "demo")  # هنوز عوض نشده
+        t, _ = await press("smart_acc_real_confirm")
+        self.assertIn("واقعی تنظیم شد", t)
+        self.assertEqual(storage.get_user(cid).get("exec_account"), "real")
+        self.assertFalse(self.bot._smart_cfg(cid).force_demo)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

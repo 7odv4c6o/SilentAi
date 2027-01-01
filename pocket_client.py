@@ -184,6 +184,140 @@ def _history_offset(count: int, timeframe: int) -> int:
     return min(45 * 86400, max(9000, int(count) * int(timeframe) + 10 * int(timeframe)))
 
 
+# ---------- Signals (کپی‌ترید از بخش Signals وب) ----------
+# سرور سیگنال‌ها را به‌صورت فریم سوکت می‌فرستد؛ نام رویدادها در API غیررسمی
+# مستند نیست. به همین دلیل روی همان سوکت موجود یک شنوندهٔ catch-all ثبت می‌شود
+# و فقط پی‌لودهایی که واقعاً شکل سیگنال دارند (دارایی + جهت) پارسر می‌شوند.
+# اگر سرور روی این اتصال فریمی نفرستد، هیچ سیگنالی ساخته نمی‌شود (دروغ ممنوع).
+_SIG_ASSET_KEYS = ("asset", "symbol", "pair", "name", "asset_name", "currency")
+_SIG_DIR_KEYS = ("direction", "dir", "side", "type", "signal_type", "cmd", "action", "position", "trend")
+
+
+def normalize_signal_asset(raw) -> str:
+    """'EUR/HUF OTC' -> 'EURHUF_otc'؛ '#AAPL OTC' -> 'AAPL_otc'."""
+    txt = str(raw or "").strip()
+    otc = "otc" in txt.lower()
+    txt = txt.replace("/", "").replace(" ", "").replace("-", "").replace("_", "").lstrip("#").upper()
+    txt = re.sub(r"[^A-Z0-9]", "", txt)
+    if otc:
+        if txt.endswith("OTC"):
+            txt = txt[:-3]
+        txt = txt + "_otc"
+    return txt
+
+
+def _sig_num(v):
+    try:
+        return float(v)
+    except Exception:
+        return None
+
+
+def _looks_like_signal(d, depth=0):
+    if depth > 3 or not isinstance(d, dict):
+        return False
+    keys = {str(k).lower() for k in d.keys()}
+    if keys & set(_SIG_ASSET_KEYS) and keys & set(_SIG_DIR_KEYS):
+        return True
+    return any(_looks_like_signal(v, depth + 1) for v in d.values() if isinstance(v, dict))
+
+
+def _plain_signal_dict(d: dict):
+    asset_raw = None
+    for k in _SIG_ASSET_KEYS:
+        if d.get(k):
+            asset_raw = d.get(k)
+            break
+    direction = None
+    for k in _SIG_DIR_KEYS:
+        v = d.get(k)
+        if v is None:
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if k in ("direction", "dir", "side") and int(v) == 1:
+                direction = "CALL"
+            elif k in ("direction", "dir", "side") and int(v) == 2:
+                direction = "PUT"
+            if direction:
+                break
+            continue
+        t = str(v).lower()
+        if any(w in t for w in ("buy", "call", "long", "bull")) or t in ("up", "1", "+"):
+            direction = "CALL"
+        elif any(w in t for w in ("sell", "put", "short", "bear")) or t in ("down", "2", "-"):
+            direction = "PUT"
+        if direction:
+            break
+    if not asset_raw or not direction:
+        return None
+    asset = normalize_signal_asset(asset_raw)
+    if not asset:
+        return None
+
+    def pick(*keys):
+        for k in keys:
+            if d.get(k) is not None:
+                return d.get(k)
+        return None
+
+    duration = _sig_num(pick("duration", "deal_duration", "period", "seconds", "time_period", "expiry_period"))
+    if duration is None:
+        duration = _sig_num(pick("ttl", "remaining", "time_left"))
+    if duration is not None:
+        if duration > 10000:      # میلی‌ثانیه
+            duration = duration / 1000.0
+        duration = int(duration) if 5 <= int(duration) <= 3600 else None
+    expiry_ts = _sig_num(pick("expiry_time", "expiration_time", "expire_at", "expires_at", "end_time", "valid_until", "expiration"))
+    if expiry_ts is not None:
+        if expiry_ts > 1e12:
+            expiry_ts = expiry_ts / 1000.0
+        if expiry_ts < 1e9:
+            expiry_ts = None
+    remaining = _sig_num(pick("remaining", "time_left", "left", "countdown", "ttl"))
+    if remaining is not None and remaining > 10000:
+        remaining = remaining / 1000.0
+    return {
+        "asset": asset,
+        "asset_raw": str(asset_raw),
+        "direction": direction,
+        "amount": _sig_num(pick("amount", "value", "stake", "sum", "money")),
+        "duration": duration,
+        "expiry_ts": expiry_ts,
+        "remaining": (int(remaining) if remaining is not None and 0 <= remaining <= 86400 else None),
+        "signal_id": (str(pick("id", "signal_id", "uuid", "key")) if pick("id", "signal_id", "uuid", "key") is not None else None),
+        "source_event": None,
+    }
+
+
+def parse_signal_payloads(payload) -> list:
+    """از هر پی‌لود سوکت، سیگنال‌های معتبر را استخراج می‌کند (حداکثر عمق ۳).
+
+    فریم‌های غیرسیگنال (کندل و...) سریع رد می‌شوند تا overhead ناچیز بماند.
+    """
+    out = []
+    containers = payload if isinstance(payload, (list, tuple)) else [payload]
+    for item in containers:
+        if isinstance(item, dict):
+            if _looks_like_signal(item):
+                one = _plain_signal_dict(item)
+                if one:
+                    out.append(one)
+                for v in item.values():
+                    if isinstance(v, (list, tuple)):
+                        for sub in v:
+                            if isinstance(sub, dict) and _looks_like_signal(sub):
+                                got = _plain_signal_dict(sub)
+                                if got:
+                                    out.append(got)
+                    elif isinstance(v, dict) and _looks_like_signal(v):
+                        got = _plain_signal_dict(v)
+                        if got:
+                            out.append(got)
+        elif isinstance(item, (list, tuple)):
+            out.extend(parse_signal_payloads(item))
+    return out
+
+
 class PocketClient:
     def __init__(self, ssid: str = "", uid: int = 0, is_demo: bool = True, assets=None,
                  dialect: str = "session", lang: str = "en", auth_url: str = "",
@@ -216,6 +350,14 @@ class PocketClient:
         self._catalog_time: float = 0
         self._disconnected = False
         self._ping_task = None
+        self.recent_signals: list[dict] = []
+        self.signal_frames_seen = 0
+
+    def pop_signals(self) -> list[dict]:
+        """سیگنال‌های دریافت‌شده از فید وب را برمی‌گرداند و بافر را خالی می‌کند."""
+        out = list(self.recent_signals)
+        self.recent_signals.clear()
+        return out
 
     # ---------- ابزارهای داخلی ----------
     @staticmethod
@@ -313,6 +455,25 @@ class PocketClient:
                 client.on.balance_success_update(self._handle_balance_event)
             except Exception:
                 log.warning("ثبت هندلر بالانس ناموفق بود", exc_info=True)
+
+            # شنوندهٔ Signals: همهٔ فریم‌های سوکت را می‌بیند؛ فقط شکل سیگنال پارسر می‌شود
+            try:
+                async def _signal_frame(event=None, *args):
+                    self.signal_frames_seen += 1
+                    try:
+                        for pl in args:
+                            for _sig in parse_signal_payloads(pl):
+                                _sig["_received_ts"] = time.time()
+                                _sig["source_event"] = str(event)
+                                self.recent_signals.append(_sig)
+                        if len(self.recent_signals) > 200:
+                            del self.recent_signals[:-200]
+                    except Exception:
+                        pass
+
+                client.sio.on("*", handler=_signal_frame)
+            except Exception:
+                log.warning("ثبت شنوندهٔ سیگنال ناموفق بود", exc_info=True)
 
             sub_assets = []
             for name in (self.assets or []):

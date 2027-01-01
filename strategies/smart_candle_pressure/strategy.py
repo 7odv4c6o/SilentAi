@@ -69,6 +69,11 @@ class Decision:
     uncertainty: object = None
     mh_features: dict = field(default_factory=dict)
     opportunity: object = None      # فرصت معامله‌نشده برای ژورنال خودیادگیری
+    # شمارش تیک‌ها: چند خریدار/فروشندهٔ قیمتی در این کندل (از روی حرکت قیمت تیک‌ها)
+    tick_up: int = 0
+    tick_down: int = 0
+    tick_neutral: int = 0
+    pressure_valid: bool = False
 
     @property
     def score(self):
@@ -223,7 +228,11 @@ class SmartCandlePressure:
                        entry_price=float(current_price), elapsed=elapsed, remaining=remaining,
                        phase=phase, tick_age=tick_age,
                        analysis_status=analysis_status, analysis_metrics=analysis_metrics,
-                       pressure_persistence=persistence, mh_features=mh_features)
+                       pressure_persistence=persistence, mh_features=mh_features,
+                       pressure_valid=bool(pressure.get("valid")),
+                       tick_up=int(getattr((pressure.get("windows") or {}).get("all"), "pos_ticks", 0) or 0),
+                       tick_down=int(getattr((pressure.get("windows") or {}).get("all"), "neg_ticks", 0) or 0),
+                       tick_neutral=int(getattr((pressure.get("windows") or {}).get("all"), "neutral_ticks", 0) or 0))
         dec.features = build_features(pressure, candle, momentum, structure, elapsed, remaining)
 
         if analysis_status == "COLLECTING":
@@ -234,7 +243,7 @@ class SmartCandlePressure:
             return dec
         if analysis_status == "REJECTED":
             dec.entry_action = "SKIP"
-            dec.entry_state = "TOO_LATE"
+            dec.entry_state = "TOO_LATE" if any(("فرصت این کندل تمام" in r) or ("زمان باقی‌مانده" in r) for r in analysis_reasons) else "MARKET_INDECISION"
             dec.reasons = list(analysis_reasons)
             return dec
 
@@ -298,7 +307,7 @@ class SmartCandlePressure:
             dec.entry_state = "STRONG_CONTINUATION" if any(("GROWING" in v or "STABLE" in v) for v in _ver) else "WEAK_CONTINUATION"
             _side_fa = "خریداران" if _dom == "CALL" else "فروشندگان"
             dec.reasons = [
-                f"فشار {_side_fa} غالب است: خرید {pressure['buy_pressure']:.0f}٪ / فروش {pressure['sell_pressure']:.0f}٪ → {_dom}",
+                f"فشار {_side_fa} غالب است: خرید {pressure['buy_pressure']:.0f}٪ / فروش {pressure['sell_pressure']:.0f}٪ → {_dom} | تیک صعودی {dec.tick_up} / نزولی {dec.tick_down} / بی‌تغییر {dec.tick_neutral}",
                 f"منبع فشار: {'حجم واقعی' if pressure['source'] == 'real' else 'تخمینی از تیک‌ها'} | امتیاز CALL {dec.score_call:.0f} / PUT {dec.score_put:.0f}",
                 f"انقضای سرِ کندل: {_exp['duration']} ثانیه | تحلیل در ثانیهٔ {elapsed:.0f}",
             ]

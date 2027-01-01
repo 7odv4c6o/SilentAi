@@ -29,6 +29,7 @@ from strategies.smart_candle_pressure.tick_recorder import TickRecorder
 from strategies.smart_candle_pressure.trade_logger import DecisionLogger, format_smart_signal
 from strategies.smart_candle_pressure.prediction_model import SampleRecorder
 from strategies.smart_candle_pressure.backtester import TickBacktester
+from strategies.smart_candle_pressure.entry_engine import STATE_FA
 from strategies.smart_candle_pressure.multi_horizon import MultiHorizonPredictor
 from strategies.smart_candle_pressure.tick_recorder import load_ticks
 from strategies.smart_candle_pressure.self_learning import (SelfLearningStore, build_trade_record, build_opportunity_record)
@@ -47,6 +48,8 @@ sniper_last: dict[int, dict] = {}
 ai_tasks: dict[int, asyncio.Task] = {}
 smart_tasks: dict[int, asyncio.Task] = {}
 smart_last: dict[int, dict] = {}
+copy_tasks: dict[int, asyncio.Task] = {}
+copy_last: dict[int, dict] = {}
 _sniper_quiet_stop: set[int] = set()
 _backtest_running: set[int] = set()
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
@@ -129,7 +132,7 @@ def main_menu(user: dict) -> InlineKeyboardMarkup:
     _cid = user.get("chat_id")
     _running = bool(_cid and ((_cid in tasks and not tasks[_cid].done()) or
                               (_cid in sniper_tasks and not sniper_tasks[_cid].done()) or
-                              (_cid in ai_tasks and not ai_tasks[_cid].done()) or (_cid in smart_tasks and not smart_tasks[_cid].done())) or user.get("auto_trade"))
+                              (_cid in ai_tasks and not ai_tasks[_cid].done()) or (_cid in smart_tasks and not smart_tasks[_cid].done()) or (_cid in copy_tasks and not copy_tasks[_cid].done())) or user.get("auto_trade"))
     if _running:
         auto = "⏸ توقف ترید خودکار"
     elif (user.get("trade_mode") or "setup") == "ai":
@@ -268,13 +271,13 @@ def _signal_keyboard(closed: bool = False) -> InlineKeyboardMarkup:
 # ---------- پایش زنده (نمایش لحظه‌ای تحلیل روی هر ارز) ----------
 async def _feed_send(app, chat_id: int, kind: str, text: str):
     """پیام پایش زنده: بار اول ساخته می‌شود، دفعات بعد همان پیام ویرایش می‌شود (بدون اسپم)."""
-    store = {"sniper": sniper_last, "ai": ai_last, "smart": smart_last}.get(kind, ai_last)
+    store = {"sniper": sniper_last, "ai": ai_last, "smart": smart_last, "copy": copy_last}.get(kind, ai_last)
     d = store.setdefault(chat_id, {})
     if d.get("feed_text") == text:
         return
     d["feed_text"] = text
     u = storage.get_user(chat_id)
-    kb = (_smart_keyboard(u, _smart_cfg(chat_id)) if kind == "smart" else (_sniper_keyboard(u) if kind == "sniper" else _ai_keyboard(u)))
+    kb = (_smart_keyboard(u, _smart_cfg(chat_id)) if kind == "smart" else (_copy_keyboard() if kind == "copy" else (_sniper_keyboard(u) if kind == "sniper" else _ai_keyboard(u))))
     try:
         if d.get("feed_msg"):
             await app.bot.edit_message_text(text, chat_id=chat_id, message_id=d["feed_msg"], reply_markup=kb)
@@ -350,6 +353,8 @@ def _smart_expiry_label(cfg) -> str:
 
 
 def _smart_keyboard(u: dict, cfg: SmartCandleConfig) -> InlineKeyboardMarkup:
+    _acc_demo = bool(getattr(cfg, "force_demo", False)) or (u.get("exec_account") or "demo") != "real"
+    _acc_real = not _acc_demo
     _prof = "پویا (AI)" if getattr(cfg, "ai_auto_analysis", True) else _SMART_TIMING_FA.get(cfg.timing_profile, cfg.timing_profile)
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("▶️ شروع تحلیل", callback_data="smart_start"),
@@ -357,6 +362,8 @@ def _smart_keyboard(u: dict, cfg: SmartCandleConfig) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("📊 تحلیل زنده", callback_data="smart_live")],
         [InlineKeyboardButton("🟢 فشار خریداران", callback_data="smart_buy"),
          InlineKeyboardButton("🔴 فشار فروشندگان", callback_data="smart_sell")],
+        [InlineKeyboardButton(f"{'✅ ' if _acc_demo else ''}🟢 حساب دمو", callback_data="smart_acc_demo"),
+         InlineKeyboardButton(f"{'✅ ' if _acc_real else ''}🔴 حساب واقعی", callback_data="smart_acc_real")],
         [InlineKeyboardButton(f"⏱ زمان تحلیل: {_prof} ↻", callback_data="smart_timing"),
          InlineKeyboardButton(f"⌛ انقضا: {_smart_expiry_label(cfg)} ↻", callback_data="smart_expiry")],
         [InlineKeyboardButton(f"🎯 حداقل امتیاز ورود: {int(cfg.min_score)} ↻", callback_data="smart_minscore"),
@@ -382,6 +389,7 @@ def _smart_panel_text(chat_id: int, u: dict, cfg: SmartCandleConfig) -> str:
         f"وضعیت: {_st}\n"
         f"💳 حساب اجرا: {'🔴 واقعی' if ((u.get('exec_account') or 'demo') == 'real' and not getattr(cfg, 'force_demo', False)) else '🟢 دمو'} | "
         f"موجودی: {f'{float(bal):.2f}$' if bal is not None else '-'}\n"
+        f"🔑 فریم دمو: {'✅ ثبت شده' if u.get('demo_ssid') else '❌ ثبت نشده'} | فریم واقعی: {'✅ ثبت شده' if u.get('real_ssid') else '❌ ثبت نشده'}\n"
         f"⏱ تحلیل: {'پویا (AI خودکار)' if getattr(cfg, 'ai_auto_analysis', True) else _SMART_TIMING_FA.get(cfg.timing_profile, cfg.timing_profile)} | "
         f"⌛ انقضا: {_smart_expiry_label(cfg)}\n"
         f"🎯 حداقل امتیاز: {int(cfg.min_score)} | اختلاف لازم: {int(cfg.min_score_diff)} | "
@@ -495,7 +503,8 @@ def _smart_snapshot_text(chat_id: int) -> str:
     cfg = _smart_cfg(chat_id)
     last = smart_last.get(chat_id, {}) or {}
     running = chat_id in smart_tasks and not smart_tasks[chat_id].done()
-    lines = ["📊 تحلیل زنده — Smart Candle Pressure", "━━━━━━━━━━━━━━━━"]
+    lines = ["📊 تحلیل زنده — Smart Candle Pressure", "━━━━━━━━━━━━━━━━",
+             f"🔄 به‌روزرسانی خودکار هر ۳ ثانیه | 🕐 {_fmt_clock()} | حساب اجرا: {'🔴 واقعی' if last.get('exec_real') else '🟢 دمو'}" ]
     if cfg.kill_switch:
         lines.append("⛔ کیل سوییچ فعال است؛ تحلیل متوقف/بدون ترید")
     if not running:
@@ -510,16 +519,27 @@ def _smart_snapshot_text(chat_id: int) -> str:
         bp, sp = st.get("pressure") or (50.0, 50.0)
         _act = st.get("last_action") or "NO TRADE"
         _tag = "🟢" if _act == "CALL" else ("🔴" if _act == "PUT" else "⚪")
-        _dom_lbl = "خریداران 🟢" if float(bp) >= float(sp) else "فروشندگان 🔴"
-        lines.append(f"{_tag} {_asset_display(asset)}: خرید {float(bp):.0f}٪ | فروش {float(sp):.0f}٪ | غالب: {_dom_lbl} | "
+        _pvalid = st.get("pressure_valid", True)
+        if not _pvalid:
+            _dom_lbl = "نامشخص ⚪ (بدون تیک جهت‌دار)"
+            _pseg = "خرید/فروش: —"
+        elif abs(float(bp) - float(sp)) < 5:
+            _dom_lbl = "برابر/نامشخص ⚪"
+            _pseg = f"خرید {float(bp):.0f}٪ | فروش {float(sp):.0f}٪"
+        else:
+            _dom_lbl = "خریداران 🟢" if float(bp) > float(sp) else "فروشندگان 🔴"
+            _pseg = f"خرید {float(bp):.0f}٪ | فروش {float(sp):.0f}٪"
+        lines.append(f"{_tag} {_asset_display(asset)}: {_pseg} | غالب: {_dom_lbl} | "
                      f"خروجی: {_act} | امتیاز CALL {_fmt_num(st.get('score_call'))} / PUT {_fmt_num(st.get('score_put'))}")
+        if st.get("tick_up") is not None and (st.get("tick_up") or st.get("tick_down")):
+            lines.append(f"   تیک‌ها: صعودی {st.get('tick_up')} | نزولی {st.get('tick_down')} | بی‌تغییر {st.get('tick_neutral')}")
         _rs = (st.get("last_reasons") or [""])[0]
         if _rs:
             lines.append(f"   {_rs}")
         _st_state = st.get("entry_state") or ""
         _st_prob = st.get("prob_win")
         if _st_state or _st_prob is not None:
-            _extra = "   🧠 " + _st_state
+            _extra = "   🧠 " + STATE_FA.get(_st_state, _st_state)
             if _st_prob is not None:
                 _extra += " | احتمال مدل %.0f%% | EV %+.2f" % (float(_st_prob) * 100, float(st.get("ev") or 0))
             lines.append(_extra)
@@ -527,6 +547,10 @@ def _smart_snapshot_text(chat_id: int) -> str:
     if op and op.get("setup") == "smart_pressure":
         lines.append(f"\n💳 ترید باز: {_asset_display(op.get('asset', ''))} {op.get('direction', '')} | {float(op.get('amount') or 0):.2f}$")
     return "\n".join(lines)
+
+
+def _fmt_clock() -> str:
+    return time.strftime("%H:%M:%S")
 
 
 def _fmt_num(v):
@@ -586,6 +610,51 @@ def _smart_run_backtest(chat_id: int) -> str:
     return "\n".join(lines)
 
 
+_SMART_PREFERRED = ("EURUSD_otc", "GBPUSD_otc", "EURGBP_otc", "USDJPY_otc", "AUDUSD_otc",
+                    "USDCAD_otc", "EURJPY_otc", "GBPJPY_otc", "XAUUSD_otc",
+                    "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "XAUUSD", "BTCUSD_otc")
+
+
+def _smart_pick_assets(cat, cfg):
+    """ارزهای نقدشوندهٔ اصلی اول (فشارشان حرکت می‌کند)؛ سهام مردهٔ OTC ته صف."""
+    items = [c for c in (cat or []) if c.get("active") and int(c.get("payout") or 0) >= int(cfg.min_payout or 80)]
+    by_name = {}
+    for c in items:
+        by_name.setdefault(str(c.get("asset")), c)
+    picked = [by_name[a] for a in _SMART_PREFERRED if a in by_name]
+    picked_names = {str(p.get("asset")) for p in picked}
+    rest = sorted((c for c in items if str(c.get("asset")) not in picked_names
+                   and not str(c.get("asset")).startswith("#")),
+                  key=lambda x: -int(x.get("payout") or 0))
+    return (picked + rest)[: int(cfg.max_assets or 6)]
+
+
+def _smart_learned_block(chat_id: int, asset: str, direction: str) -> str:
+    """اصلاح خودکار از روی ژورنال: ترکیب ارز+جهتِ ثابتاً ضررده فعلاً معامله نمی‌شود."""
+    try:
+        _store = SelfLearningStore(os.path.join(_SMART_DATA_DIR, "smart_journal.jsonl"))
+        _recs = [r for r in _store.load("trade")
+                 if r.get("asset") == asset and r.get("selected_direction") == direction
+                 and r.get("trade_result") in ("win", "loss", "draw")]
+    except Exception:
+        return ""
+    if len(_recs) < 6:
+        return ""
+    _units = 0.0
+    _wins = 0
+    for r in _recs:
+        _pr = float(r.get("payout") or 85) / 100.0
+        if r["trade_result"] == "win":
+            _units += _pr
+            _wins += 1
+        elif r["trade_result"] == "loss":
+            _units -= 1.0
+    if _units < 0 and (_wins / len(_recs)) < 0.45:
+        return (f"یادگیری ژورنال: ترکیب {_asset_display(asset)} {direction} در {len(_recs)} معاملهٔ قبلی "
+                f"فقط {_wins} برد و EV منفی داشته؛ این ترکیب فعلاً معامله نمی‌شود تا داده بهتر شود")
+    return ""
+
+
 def _smart_train_predictor(chat_id: int, cfg, predictor) -> str:
     """آموزش/بازآموزی مدل چندبازه‌ای از تیک‌های واقعی (فقط در نخ جدا صدا زده شود).
 
@@ -609,6 +678,255 @@ def _smart_train_predictor(chat_id: int, cfg, predictor) -> str:
     _valid = predictor.summary()
     _n_valid = sum(1 for v in _valid.values() if v.get("validated"))
     return f"{_n_valid} افق معتبر از {len(_valid)} افق روی دادهٔ واقعی (بقیه داده کافی ندارند و حذف شده‌اند)"
+
+
+def _copy_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⏹ توقف کپی سیگنال", callback_data="copy_stop")],
+        [InlineKeyboardButton("🔥 پنل Smart", callback_data="smart_panel")],
+        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="back")],
+    ])
+
+
+def _copy_snapshot_text(chat_id: int) -> str:
+    last = copy_last.get(chat_id) or {}
+    running = chat_id in copy_tasks and not copy_tasks[chat_id].done()
+    lines = [
+        "📋 کپی سیگنال Pocket — بخش Signals",
+        "━━━━━━━━━━━━━━━━",
+        f"🔄 به‌روزرسانی خودکار | 🕐 {_fmt_clock()} | وضعیت: {'🟢 در حال اجرا' if running else '🔴 متوقف'}",
+        f"💳 حساب اجرا: {'🔴 واقعی' if last.get('exec_real') else '🟢 دمو'}",
+        f"📡 فریم سوکت دیده‌شده: {last.get('frames_seen', 0)} | کپی‌شده: {last.get('n_trades', 0)} | ردشده (دیررسیده/منقضی/ریسک): {last.get('n_skipped', 0)}",
+        f"آخرین وضعیت: {last.get('status') or '-'}",
+    ]
+    if last.get("last_signal"):
+        lines.append(f"آخرین سیگنال: {last['last_signal']}")
+    if not last.get("seen_any"):
+        lines.append("⏳ هنوز فریم سیگنال روی اتصال فعلی دریافت نشده است. اگر سرور سیگنال‌ها را فقط برای صفحهٔ وب بفرستد، این فید چیزی نمی‌بیند و ربات چیزی جعل نمی‌کند.")
+    return "\n".join(lines)
+
+
+async def copy_signal_loop(chat_id: int, app):
+    """کپی سیگنال‌های بخش Signals وب: بررسی زمان رسیدن/انقضا و اجرا روی حساب انتخابی.
+
+    سیگنال فقط وقتی کپی می‌شود که تازه رسیده باشد و منقضی نشده باشد؛ مدت معامله
+    از خود سیگنال می‌آید (یا پیش‌فرض ۶۰). فشار/امتیاز داخلی در این حالت دخالت ندارد.
+    """
+    u0 = storage.get_user(chat_id)
+    cfg = _smart_cfg(chat_id)
+    _force_demo = bool(getattr(cfg, "force_demo", False))
+    _u_exec = dict(u0)
+    if _force_demo:
+        _u_exec["exec_account"] = "demo"
+    _real = (_u_exec.get("exec_account") or "demo") == "real"
+    client = _make_exec_client(_u_exec)
+    _acct_label = "🔴 واقعی" if _real else "🟢 دمو"
+    _feed_target = (copy_last.get(chat_id) or {}).get("feed_msg")
+    copy_last[chat_id] = {"started": time.time(), "status": "connecting", "exec_real": _real,
+                          "feed_msg": _feed_target, "feed_text": None, "n_trades": 0, "n_skipped": 0,
+                          "seen_any": False, "last_signal": "", "frames_seen": 0}
+
+    async def _say_copy(text):
+        _ft = (copy_last.get(chat_id) or {}).get("feed_msg")
+        if _ft:
+            try:
+                await app.bot.edit_message_text(text, chat_id=chat_id, message_id=_ft, reply_markup=_copy_keyboard())
+                return
+            except Exception:
+                pass
+        await app.bot.send_message(chat_id, text, reply_markup=_copy_keyboard())
+
+    if client.simulation:
+        await _say_copy("📋 کپی سیگنال Pocket\n❌ فریم حساب اجرا ثبت نشده است؛ اول حساب دمو یا واقعی را در «➕ اضافه کردن اکانت» ثبت کن.")
+        copy_tasks.pop(chat_id, None)
+        return
+    ok = await client.connect(timeout=25 if _real else 15)
+    if not ok:
+        await _say_copy("📋 کپی سیگنال Pocket\n❌ اتصال به حساب اجرا برقرار نشد (توکن SSID کهنه یا رد شده است).")
+        copy_tasks.pop(chat_id, None)
+        return
+    _cancel_stale_open(chat_id)
+    journal = SelfLearningStore(os.path.join(_SMART_DATA_DIR, "smart_journal.jsonl"))
+    risk_mgr = SmartRiskManager(cfg)
+    _seen_keys = set()
+    _cat_cache = {"t": 0.0, "payouts": {}}
+    _feed_last = 0.0
+    copy_last[chat_id]["status"] = "running — منتظر سیگنال تازه از بخش Signals"
+    try:
+        while chat_id in copy_tasks and not copy_tasks[chat_id].done():
+            try:
+                cfg = _smart_cfg(chat_id)
+                risk_mgr.cfg = cfg
+                if cfg.kill_switch:
+                    copy_last[chat_id]["status"] = "⛔ کیل سوییچ فعال است"
+                    await asyncio.sleep(2)
+                    continue
+                try:
+                    _sigs = client.pop_signals() if hasattr(client, "pop_signals") else []
+                except Exception:
+                    _sigs = []
+                copy_last[chat_id]["frames_seen"] = int(getattr(client, "signal_frames_seen", 0) or 0)
+                if _sigs:
+                    copy_last[chat_id]["seen_any"] = True
+                for _sig in _sigs:
+                    _recv = float(_sig.get("_received_ts") or time.time())
+                    _age = time.time() - _recv
+                    _exp = _sig.get("expiry_ts")
+                    if _exp and time.time() > float(_exp):
+                        copy_last[chat_id]["n_skipped"] += 1
+                        copy_last[chat_id]["status"] = f"سیگنال منقضی رد شد: {_sig.get('asset')} (انقضا {_fmt_clock()})"
+                        continue
+                    if _age > float(getattr(cfg, "copy_max_signal_age_sec", 20) or 20):
+                        copy_last[chat_id]["n_skipped"] += 1
+                        copy_last[chat_id]["status"] = f"سیگنال دیررسیده رد شد (سن {_age:.0f} ثانیه، سقف {float(getattr(cfg, 'copy_max_signal_age_sec', 20) or 20):g}): {_sig.get('asset')}"
+                        continue
+                    if storage.get_open_paper_trade(chat_id):
+                        copy_last[chat_id]["n_skipped"] += 1
+                        copy_last[chat_id]["status"] = "معاملهٔ باز وجود دارد؛ سیگنال کپی نشد"
+                        continue
+                    asset = _sig.get("asset") or ""
+                    direction = _sig.get("direction") or ""
+                    if direction not in ("CALL", "PUT") or not asset:
+                        continue
+                    _key = _sig.get("signal_id") or f"{asset}|{direction}|{int(_recv)}"
+                    if _key in _seen_keys:
+                        continue
+                    _seen_keys.add(_key)
+                    if time.time() - _cat_cache["t"] > 60 or not _cat_cache["payouts"]:
+                        try:
+                            _cat = await client.get_asset_catalog()
+                            _cat_cache = {"t": time.time(), "payouts": {str(c.get("asset")): int(c.get("payout") or 0) for c in _cat}}
+                        except Exception:
+                            pass
+                    payout = _cat_cache["payouts"].get(asset)
+                    if payout is None:
+                        copy_last[chat_id]["n_skipped"] += 1
+                        copy_last[chat_id]["status"] = f"نماد سیگنال در کاتالوگ حساب نیست: {asset}"
+                        continue
+                    if int(payout) < int(cfg.min_payout or 80):
+                        copy_last[chat_id]["n_skipped"] += 1
+                        copy_last[chat_id]["status"] = f"پرداخت سیگنال کمتر از حداقل است ({payout}٪): {asset}"
+                        continue
+                    _dur = None
+                    if getattr(cfg, "copy_use_signal_duration", True) and _sig.get("duration"):
+                        _dur = int(_sig["duration"])
+                    elif _exp:
+                        _dur = int(float(_exp) - time.time())
+                    if not _dur:
+                        _dur = int(getattr(cfg, "copy_default_duration", 60) or 60)
+                    if _dur < int(cfg.broker_min_expiry or 5):
+                        copy_last[chat_id]["n_skipped"] += 1
+                        copy_last[chat_id]["status"] = f"زمان باقی‌ماندهٔ سیگنال کافی نیست: {asset}"
+                        continue
+                    bal = await _account_balance(client, chat_id)
+                    _ok_r, _reason_r, _amount = risk_mgr.check(
+                        [t for t in storage.paper_trades(chat_id, limit=300) if t.get("setup") == "copy_signal"],
+                        bal, None, f"copy|{_key}", time.time())
+                    if not _ok_r:
+                        copy_last[chat_id]["n_skipped"] += 1
+                        copy_last[chat_id]["status"] = _reason_r
+                        continue
+                    _entry_price = 0.0
+                    try:
+                        _snap = await client.get_candles(asset, 60, 2, min_count=1, wait_seconds=3)
+                        if _snap:
+                            _entry_price = float(_snap[-1].get("close") or 0)
+                    except Exception:
+                        pass
+                    _mtype = sniper.classify_market(asset, str(asset).endswith("_otc"))
+                    _now2 = time.time()
+                    tid = storage.add_paper_trade(
+                        chat_id, asset, direction, "copy_signal", 0, _amount, int(payout),
+                        _entry_price, int(_now2), int(_now2 + _dur), _mtype, f"copy|{_key}",
+                        [f"کپی سیگنال {_sig.get('asset_raw') or asset} | رسیده {_fmt_clock()} | مدت {_dur}ث"])
+                    if tid is None:
+                        continue
+                    copy_last[chat_id]["n_trades"] += 1
+                    copy_last[chat_id]["last_signal"] = f"{_asset_display(asset)} {direction} | مدت {_dur} ثانیه | کپی در {_fmt_clock()}"
+                    copy_last[chat_id]["status"] = f"در حال کپی: {_asset_display(asset)} {direction} ({_dur}ث)"
+                    _txt = (
+                        "📋 کپی سیگنال Pocket\n"
+                        "━━━━━━━━━━━━━━━━\n"
+                        f"💱 نماد: {_asset_display(asset)} ({asset})\n"
+                        f"{'🟢' if direction == 'CALL' else '🔴'} جهت سیگنال: {direction}\n"
+                        f"⏱ مدت معامله: {_dur} ثانیه | رسیدن سیگنال: {_fmt_clock()}\n"
+                        f"💲 مبلغ: {float(_amount):.2f}$ | Payout: {int(payout)}٪\n"
+                        f"💳 حساب اجرا: {_acct_label}")
+                    _msg = None
+                    try:
+                        _msg = await app.bot.send_message(chat_id, _txt, reply_markup=_signal_keyboard(False))
+                        storage.set_paper_message(tid, _msg.message_id)
+                    except Exception:
+                        pass
+                    try:
+                        _ores = await asyncio.wait_for(
+                            client.place_order(asset, _amount, direction, _dur), timeout=_dur + 120)
+                    except Exception:
+                        log.exception("copy place_order failed/timeout")
+                        _ores = {"ok": False, "error": "timeout یا خطای شبکه هنگام ثبت سفارش"}
+                    _now3 = time.time()
+                    if _ores.get("ok"):
+                        _profit = round(float(_ores.get("profit") or 0), 8)
+                        _result = "win" if _profit > 0 else ("loss" if _profit < 0 else "draw")
+                        storage.close_paper_trade(tid, _result, _profit, 0.0, _now3)
+                        _block = (f"✅ نتیجه: WIN\n💰 سود: +{_profit:.2f}$" if _result == "win" else
+                                  f"❌ نتیجه: LOSS\n💸 ضرر: {_profit:.2f}$" if _result == "loss" else
+                                  "➖ نتیجه: DRAW")
+                        copy_last[chat_id]["status"] = f"آخرین کپی بسته شد: {_result} ({_profit:+.2f}$)"
+                    else:
+                        _result = "cancelled"
+                        storage.close_paper_trade(tid, "cancelled", 0.0, 0.0, _now3)
+                        _block = f"❌ سفارش ثبت نشد:\n{str(_ores.get('error') or 'خطای نامشخص')[:250]}"
+                        copy_last[chat_id]["status"] = "ثبت سفارش کپی ناموفق بود (لاگ سرور را ببین)"
+                    if _msg is not None:
+                        try:
+                            await app.bot.edit_message_text(_txt + "\n━━━━━━━━━━━━━━━━\n" + _block,
+                                                            chat_id=chat_id, message_id=_msg.message_id,
+                                                            reply_markup=_signal_keyboard(True))
+                        except Exception:
+                            pass
+                    if getattr(cfg, "self_learning", True):
+                        try:
+                            _rec = build_trade_record(
+                                asset=asset, market_type=_mtype, direction=direction,
+                                entry_ts=_now2, entry_price=_entry_price,
+                                buy_pressure=0, sell_pressure=0, persistence={},
+                                momentum_velocity=0, volatility=None, candle_structure={},
+                                payout=int(payout), entry_state="COPY_SIGNAL", prob_win=None, ev=None,
+                                scores={}, reasons=[f"کپی سیگنال {_sig.get('asset_raw') or asset}"],
+                                mh_features={}, analysis_duration=0,
+                                price_path=[], expiration_duration=_dur,
+                                expiration_ts=_now2 + _dur, trade_result=_result)
+                            _rec["pressure_unknown"] = True
+                            _rec["signal_received_ts"] = _recv
+                            journal.append_trade(_rec)
+                        except Exception:
+                            log.exception("copy journal append failed")
+                if time.time() - _feed_last >= 3:
+                    _feed_last = time.time()
+                    await _feed_send(app, chat_id, "copy", _copy_snapshot_text(chat_id))
+                await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("copy signal loop cycle error (ادامه می‌دهیم)")
+                await asyncio.sleep(2)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        copy_tasks.pop(chat_id, None)
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        _fm = (copy_last.get(chat_id) or {}).get("feed_msg")
+        if _fm and chat_id not in _sniper_quiet_stop:
+            try:
+                await asyncio.shield(app.bot.edit_message_text(
+                    "⏹ کپی سیگنال Pocket متوقف شد.", chat_id=chat_id, message_id=_fm,
+                    reply_markup=_copy_keyboard()))
+            except Exception:
+                pass
 
 
 async def smart_loop(chat_id: int, app):
@@ -709,8 +1027,7 @@ async def smart_loop(chat_id: int, app):
                 if time.time() - catalog_cache["t"] > 30 or not catalog_cache["items"]:
                     try:
                         _cat = await client.get_asset_catalog()
-                        _items = sorted((c for c in _cat if c.get("active") and int(c.get("payout") or 0) >= cfg.min_payout),
-                                         key=lambda x: x.get("payout", 0), reverse=True)[:int(cfg.max_assets or 6)]
+                        _items = _smart_pick_assets(_cat, cfg)
                         if _items:
                             catalog_cache = {"t": time.time(), "items": _items}
                     except Exception:
@@ -718,6 +1035,9 @@ async def smart_loop(chat_id: int, app):
                 items = catalog_cache["items"]
                 if storage.get_open_paper_trade(chat_id):
                     smart_last[chat_id]["status"] = "open_trade"
+                    if time.time() - feed_last_sent >= 3:
+                        feed_last_sent = time.time()
+                        await _feed_send(app, chat_id, "smart", _smart_snapshot_text(chat_id))
                     await asyncio.sleep(1.2)
                     continue
                 smart_last[chat_id]["status"] = "running"
@@ -786,6 +1106,10 @@ async def smart_loop(chat_id: int, app):
                     st["prob_win"] = dec.prob_win
                     st["ev"] = dec.ev
                     st["expiry_mode"] = dec.expiry_mode_chosen
+                    st["tick_up"] = dec.tick_up
+                    st["tick_down"] = dec.tick_down
+                    st["tick_neutral"] = dec.tick_neutral
+                    st["pressure_valid"] = dec.pressure_valid
                     dlogger.log({"ts": now_ts, "asset": asset, "candle_open": c_open_t,
                                  "action": dec.action, "score_call": dec.score_call, "score_put": dec.score_put,
                                  "buy_pressure": dec.buy_pressure, "sell_pressure": dec.sell_pressure,
@@ -805,6 +1129,12 @@ async def smart_loop(chat_id: int, app):
                     key = f"{asset}|smart|{dec.action}|{c_open_t}"
                     if key in traded_keys:
                         continue
+                    if getattr(cfg, "self_learning", True) and getattr(cfg, "majority_pressure_mode", False):
+                        _lb = _smart_learned_block(chat_id, asset, dec.action)
+                        if _lb:
+                            smart_last[chat_id]["status"] = _lb
+                            log.info("smart learned guard: %s", _lb)
+                            continue
                     bal = await _account_balance(client, chat_id)
                     if getattr(cfg, "risk_protection", True):
                         _ok_r, _reason_r, _amount = risk_mgr.check(
@@ -2220,7 +2550,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _sniper_run = chat_id in sniper_tasks and not sniper_tasks[chat_id].done()
         _ai_run = chat_id in ai_tasks and not ai_tasks[chat_id].done()
         _smart_run = chat_id in smart_tasks and not smart_tasks[chat_id].done()
-        if _classic_run or _sniper_run or _ai_run or _smart_run or u["auto_trade"]:
+        _copy_run = chat_id in copy_tasks and not copy_tasks[chat_id].done()
+        if _classic_run or _sniper_run or _ai_run or _smart_run or _copy_run or u["auto_trade"]:
             storage.update_user(chat_id, auto_trade=0, sniper_enabled=0)
             _sniper_quiet_stop.add(chat_id)
             if _classic_run:
@@ -2231,6 +2562,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 ai_tasks[chat_id].cancel()
             if _smart_run:
                 smart_tasks[chat_id].cancel()
+            if _copy_run:
+                copy_tasks[chat_id].cancel()
             await safe_edit(q, "⏸ ترید خودکار متوقف شد.", reply_markup=main_menu(storage.get_user(chat_id)))
         else:
             # انتخاب روش ترید: با ستاپ یا با هوش مصنوعی (هر دو روی حساب اجرا)
@@ -2238,6 +2571,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("🎯 ترید با ستاپ‌های Silent Sniper", callback_data="mode_setup")],
                 [InlineKeyboardButton("🤖 ترید با هوش مصنوعی", callback_data="mode_ai")],
                 [InlineKeyboardButton("🔥 Smart — فشار زندهٔ کندل (دمو)", callback_data="mode_smart")],
+                [InlineKeyboardButton("📋 کپی سیگنال Pocket (Signals)", callback_data="mode_copy")],
                 [InlineKeyboardButton("🏠 انصراف", callback_data="back")],
             ])
             _cur_mode = "هوش مصنوعی 🤖" if (u.get("trade_mode") or "setup") == "ai" else "ستاپ‌های Sniper 🎯"
@@ -2430,6 +2764,14 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await safe_edit(q, "✅ فیلتر payout به‌روز شد. اسکن بعدی فقط ارزهای بالاتر از این درصد را بررسی می‌کند.",
                         reply_markup=main_menu(storage.get_user(chat_id)))
 
+    elif d == "copy_stop":
+        _sniper_quiet_stop.add(chat_id)
+        _t = copy_tasks.pop(chat_id, None)
+        if _t and not _t.done():
+            _t.cancel()
+        await asyncio.sleep(0)
+        await safe_edit(q, "⏹ کپی سیگنال Pocket متوقف شد.", reply_markup=main_menu(storage.get_user(chat_id)))
+
     elif d.startswith("smart_"):
         cfg = _smart_cfg(chat_id)
         uu = storage.get_user(chat_id)
@@ -2520,6 +2862,43 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
         elif d == "smart_ai":
             await safe_edit(q, _smart_ai_text(chat_id, cfg), reply_markup=_smart_ai_keyboard(cfg))
+
+        elif d in ("smart_acc_demo", "smart_acc_real", "smart_acc_real_confirm"):
+            if d == "smart_acc_real":
+                smart_last.setdefault(chat_id, {})["acc_confirm_real"] = time.time()
+                await safe_edit(q,
+                    "🔴 اجرای Smart روی حساب واقعی (پول واقعی) و ممکن است ضرر کنی.\n"
+                    "برای تأیید، دوباره روی دکمهٔ «تأیید واقعی» بزن؛ برای انصراف به پنل برگرد.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🔴 تأیید اجرای واقعی", callback_data="smart_acc_real_confirm")],
+                        [InlineKeyboardButton("🔥 پنل Smart", callback_data="smart_panel")]]))
+            else:
+                if d == "smart_acc_real_confirm":
+                    _ts_c = float((smart_last.get(chat_id) or {}).get("acc_confirm_real") or 0)
+                    if time.time() - _ts_c > 300:
+                        await safe_edit(q, "⏰ تأیید منقضی شد؛ دوباره از پنل Smart حساب واقعی را انتخاب کن.",
+                                        reply_markup=_smart_keyboard(storage.get_user(chat_id), _smart_cfg(chat_id)))
+                        return
+                    storage.update_user(chat_id, exec_account="real")
+                    cfg.force_demo = False
+                    _smart_save_cfg(chat_id, cfg)
+                    _msg_acc = "🔴 حساب اجرای Smart روی واقعی تنظیم شد (پول واقعی)."
+                else:
+                    storage.update_user(chat_id, exec_account="demo")
+                    cfg.force_demo = True
+                    _smart_save_cfg(chat_id, cfg)
+                    _msg_acc = "🟢 حساب اجرای Smart روی دمو تنظیم شد."
+                if chat_id in smart_tasks and not smart_tasks[chat_id].done():
+                    _sd2 = smart_last.setdefault(chat_id, {})
+                    _sd2["feed_msg"] = q.message.message_id
+                    _sd2["feed_text"] = None
+                    _sniper_quiet_stop.add(chat_id)
+                    smart_tasks[chat_id].cancel()
+                    await asyncio.sleep(0.5)
+                    smart_tasks[chat_id] = asyncio.create_task(smart_loop(chat_id, ctx.application))
+                    _msg_acc += "\nحلقه با حساب انتخاب‌شده دوباره در همین پیام شروع شد."
+                await safe_edit(q, _msg_acc + "\n" + _smart_panel_text(chat_id, storage.get_user(chat_id), _smart_cfg(chat_id)),
+                                reply_markup=_smart_keyboard(storage.get_user(chat_id), _smart_cfg(chat_id)))
 
         elif d.startswith("smart_tgl_"):
             _field = {"smart_tgl_analysis": "ai_auto_analysis", "smart_tgl_entry": "ai_auto_entry",
@@ -3018,7 +3397,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                     reply_markup=_ai_keyboard(storage.get_user(chat_id)))
 
 
-    elif d in ("mode_setup", "mode_ai", "mode_smart"):
+    elif d in ("mode_setup", "mode_ai", "mode_smart", "mode_copy"):
         if d == "mode_setup":
             if not (_creds_for(u, (u.get("exec_account") or "demo") != "real")["ssid"]):
                 await safe_edit(q,
@@ -3035,6 +3414,32 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                  "⚠️ کلید AI ثبت نشده؛ فعلاً فقط ستاپ‌ها تحلیل می‌کنند. از پنل «🤖 هوش مصنوعی» کلید را ثبت کن.") +
                 f"حساب اجرا: {'🔴 واقعی (پول واقعی)' if (u.get('exec_account') or 'demo') == 'real' else '🟢 دمو'}\nبرای توقف، دکمه اصلی شروع ترید را دوباره بزن.",
                 reply_markup=main_menu(storage.get_user(chat_id)))
+        elif d == "mode_copy":
+            if chat_id in copy_tasks and not copy_tasks[chat_id].done():
+                await safe_edit(q, _copy_snapshot_text(chat_id), reply_markup=_copy_keyboard())
+                return
+            _cfgc = _smart_cfg(chat_id)
+            if _cfgc.kill_switch:
+                await safe_edit(q, "🛑 کیل سوییچ Smart فعال است؛ اول در «🛡️ مدیریت ریسک» پنل Smart آن را خاموش کن.", reply_markup=main_menu(u))
+                return
+            _need_demo = bool(getattr(_cfgc, "force_demo", False)) or (u.get("exec_account") or "demo") != "real"
+            if not (_creds_for(u, _need_demo)["ssid"]):
+                await safe_edit(q,
+                    "📋 کپی سیگنال Pocket\n❌ فریم حساب اجرا ثبت نشده است.\n"
+                    "از «➕ اضافه کردن اکانت (SSID)» اول فریم حساب انتخابی (دمو/واقعی) را بفرست، بعد دوباره شروع را بزن.",
+                    reply_markup=main_menu(u))
+                return
+            _sdc = copy_last.setdefault(chat_id, {})
+            _sdc["feed_msg"] = q.message.message_id
+            _sdc["feed_text"] = None
+            copy_tasks[chat_id] = asyncio.create_task(copy_signal_loop(chat_id, ctx.application))
+            await safe_edit(q,
+                "📋 کپی سیگنال Pocket شروع شد\n"
+                "سیگنال‌های بخش Signals وب روی همین اتصال شنیده می‌شوند؛ زمان رسیدن و انقضای هر سیگنال بررسی می‌شود و فقط سیگنال تازه روی حساب انتخابی کپی می‌شود.\n"
+                "وضعیت زنده در همین پیام به‌روزرسانی می‌شود؛ پیام جدید باز نمی‌شود.\n"
+                "⏳ در حال اتصال...",
+                reply_markup=_copy_keyboard())
+            return
         elif d == "mode_smart":
             if chat_id in smart_tasks and not smart_tasks[chat_id].done():
                 await safe_edit(q, _smart_snapshot_text(chat_id), reply_markup=_smart_keyboard(storage.get_user(chat_id), _smart_cfg(chat_id)))
